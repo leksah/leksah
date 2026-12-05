@@ -1347,7 +1347,7 @@ newIDE showMenubar macTitlebar developLeksah runJs = do
                             -- Clamped on the way IN as well as on the way out,
                             -- so a hand-edited or corrupt session file can't
                             -- restore a window at an unusable size.
-                            (clampZoom (fromMaybe 100 (wwsZoom w))) False)
+                            (clampZoom (fromMaybe 100 (wwsZoom w))) False False)
               | (i, w) <- zip [0 ..] wwsList ]
             nWins    = length wwsList
         metaLog $ "boot: session + leksah windows read (" <> show nWins <> " window(s))"
@@ -1456,7 +1456,7 @@ defaultWebWindow :: WebWindow
 defaultWebWindow = WebWindow
   { _wwWide0 = [], _wwActive = Nothing
   , _wwTall = TallShow, _wwWide1 = TallShow, _wwFrame = Nothing
-  , _wwZoom = 100, _wwRemote = False }
+  , _wwZoom = 100, _wwRemote = False, _wwOffline = False }
 
 -- | Allocate a fresh 'WindowId', seed a default 'WebWindow' for it, and make it
 -- the active window if none is yet.  A cell write, so any already-open window
@@ -1525,7 +1525,9 @@ claimRemoteWindow :: App -> Maybe WindowId -> IO (WindowId, Int)
 claimRemoteWindow app prev = do
   ui <- readCell (appUi app)
   wid <- case prev of
-    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww -> return w
+    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww -> do
+      modifyCell (appUi app) (webWindows %~ M.adjust (\x -> x { _wwOffline = False }) w)
+      return w
     _ -> mintRemoteWindow app
   gen <- atomicModifyIORef' remoteGensRef $ \m ->
     let g = maybe 0 (+ 1) (M.lookup wid m) in (M.insert wid g m, g)
@@ -1578,9 +1580,11 @@ remoteWindowGone app wid gen = do
   latest <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
   when latest $ do
     prev <- M.lookup wid <$> readIORef remoteKeyPrevRef
-    modifyCell (appUi app) $ \ui -> case ui ^. activeWindow of
-      Just a | a == wid -> ui & activeWindow .~ (keyAfterRemote wid prev ui <|> Just wid)
-      _ -> ui
+    modifyCell (appUi app) $ \ui0 ->
+      let ui = ui0 & webWindows %~ M.adjust (\x -> x { _wwOffline = True }) wid
+      in case ui ^. activeWindow of
+        Just a | a == wid -> ui & activeWindow .~ (keyAfterRemote wid prev ui <|> Just wid)
+        _ -> ui
     void . forkIO $ do
       threadDelay (remoteWindowGrace * 1000000)
       still <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
@@ -1638,7 +1642,7 @@ adoptWindowId wid app = modifyCell (appUi app) $ \ui ->
 -- | The wide0 (editor/terminal) state a window has before it is seeded — used
 -- only as a 'M.findWithDefault' fallback (every live window is seeded first).
 emptyWebWindow :: WebWindow
-emptyWebWindow = WebWindow [] Nothing TallShow TallShow Nothing 100 False
+emptyWebWindow = WebWindow [] Nothing TallShow TallShow Nothing 100 False False
 
 -- | Move wide0 tab @k@ into window @w@ as its new MRU-front active tab, removing
 -- it from whichever window currently owns it.  This is how "open from the shared
@@ -1760,6 +1764,13 @@ lwFocusedWindow tree lw = do
 -- window when the tree resolves one (falling back to any of its session's tabs,
 -- or its remote TerminalKey tab).  Shared side/bottom tabs and panes not open
 -- in any window's wide0 have no owner ('Nothing').
+-- | How the flipper draws a window's icon: 0 a Mac window, 1 a phone's
+-- window, 2 a phone's window while the phone is away.
+flipWindowKind :: Map WindowId WebWindow -> WindowId -> Int
+flipWindowKind wins w = case M.lookup w wins of
+  Just ww | _wwRemote ww -> if _wwOffline ww then 2 else 1
+  _ -> 0
+
 flipOwnerWindow :: Map Text LeksahWindow -> Map Text (Text, [TmuxWindow]) -> Map WindowId WebWindow -> FlipItem -> Maybe WindowId
 flipOwnerWindow lws tree wins fi =
   let ks = case fi of
@@ -3874,8 +3885,9 @@ flipMirrorJs = T.unlines
   , "    items.forEach(function(it){"
   , "      var d = document.createElement('div'); var b = document.createElement('button');"
   , "      var ic = document.createElement('span');"
-  , "      ic.className = 'flip-win-icon' + (it[1] < 0 ? ' shared' : '');"
-  , "      if (it[1] >= 0) ic.style.backgroundColor = window.leksahWindowColor(it[1]);"
+  , "      ic.className = 'flip-win-icon' + (it[1] < 0 ? ' shared' : it[3] === 1 ? ' phone' : it[3] === 2 ? ' phone offline' : '');"
+  , "      if (it[1] >= 0){ if (it[3] === 2) ic.style.borderColor = window.leksahWindowColor(it[1]);"
+  , "                       else ic.style.backgroundColor = window.leksahWindowColor(it[1]); }"
   , "      b.appendChild(ic);"
   , "      if (it[2]){ var ti = document.createElement('img');"
   -- tree-window icons carry a meaningful alert colour → exempt from the swap.
@@ -4286,8 +4298,12 @@ terminalKeyBarJs = T.unlines
   , "        var t = e.touches[0];"
   , "        if (Math.abs(t.clientX - x0) > 10 || Math.abs(t.clientY - y0) > 10) moved = true;"
   , "      }, { passive: true });"
-  , "      term.element.addEventListener('touchend', function(){"
+  , "      term.element.addEventListener('touchend', function(e){"
   , "        last = term;"
+  -- A tap on a file name (or URL) follows the link instead: no keyboard,
+  -- and preventDefault keeps the tap's mouse events (and focus) from xterm.
+  , "        if (!moved && window.LeksahTermLinks && window.LeksahTermLinks.tap"
+  , "            && window.LeksahTermLinks.tap(term, x0, y0)){ e.preventDefault(); return; }"
   , "        if (!moved && !keyboardUp()) showKeyboard(term);"
   , "        setTimeout(update, 300);"
   , "      });"
@@ -5047,6 +5063,7 @@ terminalLinksJs = T.unlines
   , "        }"
   , "        return links.length ? links : undefined;"
   , "    }"
+  , "    term.__leksahLinksOf = linksOf;"
   , "    term.registerLinkProvider({ provideLinks: function(y, cb){"
   , "      var found;"
   , "      try { misses = []; found = linksOf(y); } catch(e){ found = undefined; }"
@@ -5059,7 +5076,53 @@ terminalLinksJs = T.unlines
   , "      });"
   , "    }});"
   , "  }"
-  , "  return { setProjectFiles: setProjectFiles, resolved: resolved, attach: attach, setEnabled: setEnabled, resolveHover: resolveHover };"
+  -- A tap on a touch screen (LeksahKeyBar's touchend), at client (cx, cy):
+  -- if it lands on a link, follow it and say so (true), and the tap neither
+  -- raises the keyboard nor reaches xterm.  A path on the tapped spot that
+  -- leksah has yet to settle counts too: it is asked about, and followed if
+  -- it turns out to be a file.  xterm's own link handling needs a hover
+  -- first, which a tap does not give.
+  , "  function tap(term, cx, cy){"
+  , "    var links = term && term.__leksahLinksOf;"
+  , "    var scr = term && term.element && term.element.querySelector('.xterm-screen');"
+  , "    var buf = term && term.buffer && term.buffer.active;"
+  , "    if (!links || !scr || !buf || !enabled) return false;"
+  , "    var r = scr.getBoundingClientRect();"
+  , "    if (!r.width || !r.height || cx < r.left || cy < r.top || cx >= r.right || cy >= r.bottom) return false;"
+  , "    var x = Math.floor((cx - r.left) / (r.width / term.cols)) + 1;"
+  , "    var y = Math.floor((cy - r.top) / (r.height / term.rows)) + buf.viewportY + 1;"
+  , "    var ev = { clientX: cx, clientY: cy, preventDefault: function(){} };"
+  , "    function hit(ls){"
+  , "      if (!ls) return null;"
+  , "      for (var i = 0; i < ls.length; i++){"
+  , "        var g = ls[i].range;"
+  , "        if (g.start.y === y && x >= g.start.x && x <= g.end.x) return ls[i];"
+  , "      }"
+  , "      return null;"
+  , "    }"
+  , "    var found;"
+  , "    misses = [];"
+  , "    try { found = hit(links(y)); } catch(e){ found = null; }"
+  , "    var asked = misses; misses = null;"
+  , "    if (found){ found.activate(ev); return true; }"
+  , "    if (!asked.length) return false;"
+  , "    var line = buf.getLine(y-1), text = line ? line.translateToString(true) : '';"
+  , "    var at = x - 1, waiting = GUT.test(text), m;"
+  , "    function over(re, g){"
+  , "      re.lastIndex = 0;"
+  , "      while (!waiting && (m = re.exec(text)))"
+  , "        if (at >= m.index && at < m.index + m[0].length && asked.indexOf(norm(m[g].trim())) >= 0) waiting = true;"
+  , "    }"
+  , "    over(UM, 1); over(RE, 1);"
+  , "    if (!waiting) return false;"
+  , "    ask(asked, function(){"
+  , "      var again;"
+  , "      try { again = hit(links(y)); } catch(e){ again = null; }"
+  , "      if (again) again.activate(ev);"
+  , "    });"
+  , "    return true;"
+  , "  }"
+  , "  return { setProjectFiles: setProjectFiles, resolved: resolved, attach: attach, setEnabled: setEnabled, resolveHover: resolveHover, tap: tap };"
   , "})();"
   ]
 
@@ -8900,12 +8963,19 @@ main showMenubar macTitlebar wid ctx = mdo
         -- A small square before each entry, coloured by the OS window that owns
         -- the pane — a visual cue of where selecting it will take you.  Only when
         -- there is more than one window (a single window needs no disambiguation).
+        -- A phone's window is drawn as a little phone (taller than wide);
+        -- while the phone is away it is an outline only.
         flipIconAttr :: Int -> (Map Text LeksahWindow, Map Text (Text, [TmuxWindow]), Map WindowId WebWindow) -> FlipItem -> Map Text Text
         flipIconAttr cnt (lws, tree, wins) fi
           | cnt <= 1 = "style" =: "display:none"
           | otherwise = case flipOwnerWindow lws tree wins fi of
-              Just w  -> "class" =: "flip-win-icon"
+              Just w  -> case flipWindowKind wins w of
+                0 -> "class" =: "flip-win-icon"
                       <> "style" =: ("background-color:" <> windowColorCss w)
+                1 -> "class" =: "flip-win-icon phone"
+                      <> "style" =: ("background-color:" <> windowColorCss w)
+                _ -> "class" =: "flip-win-icon phone offline"
+                      <> "style" =: ("border-color:" <> windowColorCss w)
               Nothing -> "class" =: "flip-win-icon shared"
         -- The type icon (file icon for editors, tmux-window icon for terminals /
         -- their panes) between the owner-window square and the label.  A terminal
@@ -9115,7 +9185,8 @@ main showMenubar macTitlebar wid ctx = mdo
       (\items lws wins names tree ->
          [ ( flipItemLabel lws names tree fi
            , maybe (-1) (\(WindowId n) -> n) (flipOwnerWindow lws tree wins fi)
-           , fromMaybe "" (flipIconSrc lws tree fi) )
+           , fromMaybe "" (flipIconSrc lws tree fi)
+           , maybe 0 (flipWindowKind wins) (flipOwnerWindow lws tree wins fi) )
          | (_, fi) <- items ])
       <$> flipItemsD <*> leksahWindowsD' <*> webWindowsD <*> terminalNamesD <*> allTreeD
     flipMirrorStateD <- holdUniqDyn $
@@ -9237,7 +9308,11 @@ main showMenubar macTitlebar wid ctx = mdo
         crossFlipE0 = fmapMaybe (either Just (const Nothing)) classifiedFlipE
         -- Tag each cross-window select with whether it was a click on the
         -- item (which fires in the same frame as the commit).
-        crossFlipE = fmapMaybe (\(c, mx) -> (\x -> (c, x)) <$> mx) $
+        -- An item of a phone that has gone away is always brought here, as
+        -- if clicked: there is no window of its to raise.
+        crossFlipE = attachWith (\wins (c, x@(w, _)) -> (c || flipWindowKind wins w == 2, x))
+                       (current webWindowsD) $
+          fmapMaybe (\(c, mx) -> (\x -> (c, x)) <$> mx) $
           mergeWith (\(c1, x1) (c2, x2) -> (c1 || c2, x1 <|> x2))
             [ (True, Nothing) <$ flipClickE, (\x -> (False, Just x)) <$> crossFlipE0 ]
         localFlipE = fmapMaybe (either (const Nothing) Just) classifiedFlipE

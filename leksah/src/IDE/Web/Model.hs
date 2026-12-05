@@ -163,6 +163,11 @@ data WebWindow = WebWindow
                                    --   port: never saved in the session, and
                                    --   dropped when its connection goes
                                    --   (see 'IDE.Web.Main.jsMain').
+  , _wwOffline :: Bool             -- ^ a remote window whose phone has gone
+                                   --   (switched app, locked, out of range):
+                                   --   kept for it a while, shown so in the
+                                   --   flipper, and picking one of its items
+                                   --   there brings it to the picking window.
   } deriving (Eq, Show)
 
 -- | A flipper (Ctrl-Tab) target: an ordinary tab, an individual tmux pane
@@ -275,7 +280,7 @@ data WebUi = WebUi
                                        --   pane visits another OS window
   , _activeWindow  :: Maybe WindowId   -- ^ which OS window has focus
   , _nextWindowId  :: Int              -- ^ OS-window id minter
-  , _flipMirror    :: Maybe (Int, [(Text, Int, Text)], Int)
+  , _flipMirror    :: Maybe (Int, [(Text, Int, Text, Int)], Int)
     -- ^ ctrl-tab flipper overlay state while flipping
   , _flipMru       :: [FlipItem]       -- ^ flip order, most recent first
   , _paneAISession :: Map.Map AIPaneRef Text
