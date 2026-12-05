@@ -74,6 +74,7 @@ import Data.Map (Map)
 import qualified Data.Set as S
        (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList)
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Text (Text)
 import qualified Data.Text as T (pack, unpack, unlines, isPrefixOf, null, intercalate, breakOn, breakOnEnd, drop, dropEnd, length, take, stripPrefix, takeWhile, all, splitOn, replace, concatMap, singleton, dropWhile)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8)
@@ -84,7 +85,8 @@ import Text.Read (readMaybe)
 import System.Directory
        (createDirectoryIfMissing, doesFileExist, doesDirectoryExist,
         getDirectoryContents, removeFile,
-        getHomeDirectory, makeRelativeToCurrentDirectory)
+        getHomeDirectory, makeRelativeToCurrentDirectory,
+        getFileSize, getModificationTime)
 import IDE.Utils.Spawn (readProcessWithExitCode)
 import Data.Aeson (Value, decodeStrict', encode, withObject, (.:))
 import qualified Data.Aeson as A
@@ -122,7 +124,9 @@ import Network.Wai.Application.Static
        (defaultWebAppSettings, staticApp)
 import Network.Wai.Handler.Warp
        (defaultSettings, setTimeout, runSettingsSocket)
-import Network.WebSockets (defaultConnectionOptions)
+import Network.WebSockets
+       (ConnectionOptions(..), CompressionOptions(..), defaultConnectionOptions,
+        defaultPermessageDeflate)
 
 import Criterion.Measurement (initializeTime)
 #endif
@@ -1890,13 +1894,20 @@ jsMain showMenubar macTitlebar mbWid app = do
 #else
   -- Only the remote-access listener is HTTPS (the loopback port is plain
   -- HTTP, and native windows are not served over the network at all).
-  remote <- (== ("https:" :: Text)) <$> (valToText =<< eval ("location.protocol" :: Text))
+  --
+  -- One round trip asks all this page's questions (each is a wait on a
+  -- phone's Wi-Fi): is it remote, which window did it have (a phone coming
+  -- back from another app, from sleep, after a restart of its page: see
+  -- 'claimRemoteWindow'), and did it load the editor and terminal bundles
+  -- itself ('remoteIndexHtml')?
+  pageInfo <- T.splitOn "|" <$> (valToText =<< eval
+    ("location.protocol + '|' + (window.leksahBundlesPreloaded ? '1' : '') + '|'"
+      <> " + (location.protocol === 'https:' ? (localStorage.getItem('leksahRemoteWindow') || '') : '')" :: Text))
+  let remote = take 1 pageInfo == ["https:"]
+      bundlesPreloaded = take 1 (drop 1 pageInfo) == ["1"]
 #endif
-  -- A phone coming back (from another app, from sleep, after a restart of
-  -- its page) asks for the window it had: see 'claimRemoteWindow'.
-  prevRemote <- if not remote then return Nothing else
-    fmap WindowId . readMaybe . T.unpack
-      <$> (valToText =<< eval ("localStorage.getItem('leksahRemoteWindow') || ''" :: Text))
+  let prevRemote = if not remote then Nothing else
+        WindowId <$> (readMaybe . T.unpack =<< listToMaybe (drop 2 pageInfo))
   (wid, remoteGen) <- liftIO $ if remote
     then claimRemoteWindow app prevRemote
     else (\w -> (w, 0)) <$> maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
@@ -1940,30 +1951,12 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- and PAUSES rendering, and the pane shows empty).
   xtermCss <- encodeUtf8 <$> (valToText =<< eval ("window.leksahXtermCss || ''" :: Text))
 #else
-  -- CodeMirror 6 (bundled, exposes window.LeksahCM). It injects its own
-  -- styles (incl. the editor theme) at runtime, so there is no CSS to load.
-  _ <- liftIO (readFile $ dataDir </> "cm6/leksah-cm6.js") >>= eval
-
-  -- xterm.js (terminal pane) — loaded as globals `Terminal` / `FitAddon`.
+  -- The editor and terminal bundles, in this order (see 'pageBundles' for
+  -- what each is).  A phone's page loaded them itself, as cached <script>
+  -- files ('remoteIndexHtml'); everywhere else they are sent over the bridge.
   xtermCss <- liftIO . BS.readFile $ dataDir </> "xterm/xterm.css"
-  _ <- liftIO (readFile $ dataDir </> "xterm/xterm.js") >>= eval
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-fit.js") >>= eval
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-webgl.js") >>= eval
-  -- Unicode 11 width tables: xterm.js defaults to Unicode 6, where emoji
-  -- measure width 1 — modern apps and tmux assume 2, so glyphs like ✅
-  -- squeeze into one cell and misalign everything after them.
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-unicode11.js") >>= eval
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-search.js") >>= eval
-  -- Inline images rendered into the scrollback — SIXEL, iTerm2 OSC 1337 and the
-  -- kitty graphics protocol, so img2sixel/chafa/imgcat/icat just work.  A
-  -- program in a tmux pane wraps them in tmux's DCS passthrough
-  -- (allow-passthrough, see ReplTmux.writeTmuxConf), which IDE.Web.KittyGraphics
-  -- unwraps on the way in — that module also serves the transmission media the
-  -- addon can't (kitty's t=s shared memory, t=f files).
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-image.js") >>= eval
-  -- OSC 52: programs in a terminal (vim/tmux copy-mode, incl. over ssh where
-  -- pbcopy can't reach) set the system clipboard.
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-clipboard.js") >>= eval
+  unless bundlesPreloaded $
+    forM_ pageBundles $ \b -> liftIO (readFile $ dataDir </> b) >>= eval
 #endif
   metaLog "boot: editor + xterm bundles eval'd"
 
@@ -1984,6 +1977,8 @@ jsMain showMenubar macTitlebar mbWid app = do
   _ <- eval terminalMouseScaleJs
   -- window.LeksahKeyBar: the on-screen terminal keys for phones.
   _ <- eval terminalKeyBarJs
+  -- window.LeksahTreeZoom: pinch-zoom for the Workspace and tmux trees.
+  _ <- eval treeZoomJs
 
   -- Builds xterm linkHandlers for OSC 8 hyperlinks (window.LeksahOscLinks): a hover
   -- tooltip with the URL, and click-to-open for http(s) links.
@@ -2403,8 +2398,15 @@ startJSaddle p runJs jsm = do
   -- bind), so a fresh :main after :reload can rebind it.
   -- Watched ('IDE.Web.WarpJSaddle'): a phone on the remote-access port is a
   -- browser connection, and its window must retire when it goes.
+  --
+  -- Compressed (permessage-deflate, when the browser offers it): jsaddle's
+  -- batches are JSON, a full window's build is megabytes of it, and a phone
+  -- gets it over Wi-Fi.  The native windows don't use this socket at all.
+  remotePage <- remoteIndexHtml <$> bundleUrls dataDir
   warpTid <- forkIO $ runServer =<<
     jsaddleOrWatched defaultConnectionOptions
+                { connectionCompressionOptions =
+                    PermessageDeflateCompression defaultPermessageDeflate }
               (addDebugMenu >> jsm >> syncPoint)
               (\req sendResponse ->
         case (W.requestMethod req, W.pathInfo req) of
@@ -2418,7 +2420,7 @@ startJSaddle p runJs jsm = do
                     $ W.responseLBS H.status200
                         [ ("Content-Type", "text/html; charset=utf-8")
                         , ("Cache-Control", "no-store") ]
-                    (LBS.fromStrict remoteIndexHtml)
+                    (LBS.fromStrict remotePage)
             -- Front ends that NAVIGATE to the server instead of injecting the
             -- index HTML natively (webview2) land here.
             ("GET", []) ->
@@ -2459,8 +2461,14 @@ startJSaddle p runJs jsm = do
 -- | The page a phone gets (the HTTPS remote-access port): the browser index
 -- page ('IDE.Web.WarpJSaddle.indexHtml', which loads jsaddle.js) with
 -- 'reconnectJs' first.
-remoteIndexHtml :: ByteString
-remoteIndexHtml = encodeUtf8 $ T.unlines
+--
+-- It also loads the editor and terminal bundles ('pageBundles', about 1.8 MB)
+-- itself, before jsaddle.js starts the connection: as files they are cached
+-- by the phone, where sent through the websocket they came again on every
+-- launch, reconnect and reload.  Each URL carries its file's version
+-- ('bundleUrls'), so a rebuilt leksah is never served a stale copy.
+remoteIndexHtml :: [Text] -> ByteString
+remoteIndexHtml bundles = encodeUtf8 $ T.unlines $
   [ "<!DOCTYPE html>"
   , "<html>"
   , "<head>"
@@ -2471,9 +2479,49 @@ remoteIndexHtml = encodeUtf8 $ T.unlines
   , "</head>"
   , "<body>"
   , "</body>"
-  , "<script src=\"/jsaddle.js\"></script>"
+  ] <>
+  [ "<script src=\"" <> u <> "\"></script>" | u <- bundles ] <>
+  [ "<script>window.leksahBundlesPreloaded = true;</script>" | not (null bundles) ] <>
+  [ "<script src=\"/jsaddle.js\"></script>"
   , "</html>"
   ]
+
+-- | The editor and terminal bundles every page needs before leksah builds
+-- it, in load order, relative to the data dir:
+--
+-- * CodeMirror 6 (@window.LeksahCM@); it injects its own styles, the editor
+--   theme included, at runtime, so there is no CSS to load;
+-- * xterm.js and its addons, as globals (@Terminal@, @FitAddon@, …):
+--   unicode11 because xterm.js defaults to Unicode 6, where emoji measure
+--   width 1 and misalign everything after them (modern apps and tmux assume
+--   2); image for SIXEL, iTerm2 OSC 1337 and kitty graphics (a program in a
+--   tmux pane wraps them in tmux's DCS passthrough, which
+--   "IDE.Web.KittyGraphics" unwraps on the way in, and serves the
+--   transmission media the addon can't); clipboard for OSC 52, so vim and
+--   tmux copy-mode, over ssh too, can set the system clipboard.
+pageBundles :: [FilePath]
+pageBundles =
+  [ "cm6/leksah-cm6.js"
+  , "xterm/xterm.js"
+  , "xterm/addon-fit.js"
+  , "xterm/addon-webgl.js"
+  , "xterm/addon-unicode11.js"
+  , "xterm/addon-search.js"
+  , "xterm/addon-image.js"
+  , "xterm/addon-clipboard.js"
+  ]
+
+-- | 'pageBundles' as URLs on leksah's own server, each with a version query
+-- from the file's size and modification time.  The static server ignores
+-- the query, and sends these with a year's max-age, so the query is what
+-- makes a phone fetch a bundle again after it changes.
+bundleUrls :: FilePath -> IO [Text]
+bundleUrls dataDir = forM pageBundles $ \b -> do
+  let f = dataDir </> b
+  size <- getFileSize f
+  mtime <- getModificationTime f
+  let stamp = show size <> "-" <> show (floor (utcTimeToPOSIXSeconds mtime) :: Integer)
+  return $ "/" <> T.pack b <> "?v=" <> T.pack stamp
 
 -- | Keeps a phone's page connected through restarts, sleep and app switches.
 -- jsaddle.js reconnects only on an error, and its reload-on-restart needs
@@ -4303,6 +4351,142 @@ terminalKeyBarJs = T.unlines
   , "             keyboard: keyboardUp() };"
   , "  }"
   , "  return { register: register, filter: filter, update: update, state: state };"
+  , "})();"
+  ]
+
+-- | window.LeksahTreeZoom: pinch to zoom the Workspace and tmux trees (two
+-- fingers on a touch screen, a trackpad pinch, or a ctrl-wheel), each tree by
+-- its own factor, kept per device in localStorage.  A display with no
+-- pointer that can hover starts them at 120%, for rows big enough to tap.
+-- The CSS that applies the factors is in "IDE.Web.Layout".
+treeZoomJs :: Text
+treeZoomJs = T.unlines
+  [ "(function(){"
+  , "  if (window.LeksahTreeZoom) return;"
+  , "  // The trees that zoom, by the class of their .leksah-nav root.  Each has"
+  , "  // its own zoom, kept per device (localStorage), and applied by CSS"
+  , "  // (Layout.hs) as --leksah-tree-zoom-NAME on the root's children."
+  , "  var TREES = ['workspace', 'terminals'];"
+  , "  var MIN = 0.6, MAX = 2.5;"
+  , "  // A display with no pointer that can hover (a phone, a tablet without a"
+  , "  // trackpad) starts a little larger: rows sized for a mouse are hard to tap."
+  , "  var touchOnly = !!(window.matchMedia && window.matchMedia('(any-hover: none)').matches);"
+  , "  var DEFAULT = touchOnly ? 1.2 : 1;"
+  , "  var root = document.documentElement;"
+  , "  var cur = {};"
+  , "  function clamp(z){ return Math.min(MAX, Math.max(MIN, z)); }"
+  , "  function storeKey(name){ return 'leksahTreeZoom.' + name; }"
+  , "  function stored(name){"
+  , "    var v = NaN;"
+  , "    try { v = parseFloat(localStorage.getItem(storeKey(name))); } catch (e) {}"
+  , "    return (isFinite(v) && v > 0) ? clamp(v) : DEFAULT;"
+  , "  }"
+  , "  function save(name){"
+  , "    try {"
+  , "      if (Math.abs(cur[name] - DEFAULT) < 0.005) localStorage.removeItem(storeKey(name));"
+  , "      else localStorage.setItem(storeKey(name), String(cur[name]));"
+  , "    } catch (e) {}"
+  , "  }"
+  , "  function apply(name){"
+  , "    root.style.setProperty('--leksah-tree-zoom-' + name, String(Math.round(cur[name] * 1000) / 1000));"
+  , "  }"
+  , "  TREES.forEach(function(name){ cur[name] = stored(name); apply(name); });"
+  , ""
+  , "  function treeOf(el){"
+  , "    var nav = el && el.closest ? el.closest('.leksah-nav') : null;"
+  , "    if (!nav) return null;"
+  , "    for (var i = 0; i < TREES.length; i++)"
+  , "      if (nav.classList.contains(TREES[i])) return { name: TREES[i], el: nav };"
+  , "    return null;"
+  , "  }"
+  , "  // Zoom one tree, keeping the row at clientY where it is.  clientY and the"
+  , "  // tree's rectangle are in visual pixels, its scrollTop in pixels before"
+  , "  // the window's own zoom (--leksah-zoom on <html>), hence the division."
+  , "  function zoomTo(tree, z, clientY){"
+  , "    z = clamp(z);"
+  , "    var old = cur[tree.name];"
+  , "    if (Math.abs(z - old) < 0.001) return;"
+  , "    var page = parseFloat(getComputedStyle(root).getPropertyValue('--leksah-zoom')) || 1;"
+  , "    var r = tree.el.getBoundingClientRect();"
+  , "    var y = Math.max(0, clientY - r.top) / page, top = tree.el.scrollTop;"
+  , "    cur[tree.name] = z;"
+  , "    apply(tree.name);"
+  , "    tree.el.scrollTop = (top + y) * (z / old) - y;"
+  , "  }"
+  , ""
+  , "  // Two fingers on a touch screen."
+  , "  var pinch = null;"
+  , "  function span(t){"
+  , "    var dx = t[0].clientX - t[1].clientX, dy = t[0].clientY - t[1].clientY;"
+  , "    return Math.sqrt(dx * dx + dy * dy);"
+  , "  }"
+  , "  function midY(t){ return (t[0].clientY + t[1].clientY) / 2; }"
+  , "  document.addEventListener('touchstart', function(e){"
+  , "    if (e.touches.length !== 2) return;"
+  , "    var tree = treeOf(e.touches[0].target) || treeOf(e.touches[1].target);"
+  , "    if (!tree) return;"
+  , "    var d = span(e.touches);"
+  , "    if (d < 10) return;"
+  , "    pinch = { tree: tree, d0: d, z0: cur[tree.name] };"
+  , "    e.preventDefault();"
+  , "  }, { capture: true, passive: false });"
+  , "  document.addEventListener('touchmove', function(e){"
+  , "    if (!pinch || e.touches.length < 2) return;"
+  , "    e.preventDefault();"
+  , "    zoomTo(pinch.tree, pinch.z0 * span(e.touches) / pinch.d0, midY(e.touches));"
+  , "  }, { capture: true, passive: false });"
+  , "  function touchDone(e){"
+  , "    if (!pinch || e.touches.length >= 2) return;"
+  , "    save(pinch.tree.name);"
+  , "    pinch = null;"
+  , "  }"
+  , "  document.addEventListener('touchend', touchDone, true);"
+  , "  document.addEventListener('touchcancel', touchDone, true);"
+  , ""
+  , "  // A trackpad pinch: WebKit's gesture events (Safari, the Mac app), or a"
+  , "  // ctrl-wheel (what Chrome makes of a pinch).  iOS sends gesture events"
+  , "  // alongside the touches; those are ignored while a touch pinch is on."
+  , "  var gesture = null;"
+  , "  document.addEventListener('gesturestart', function(e){"
+  , "    if (pinch) return;"
+  , "    var tree = treeOf(e.target);"
+  , "    if (!tree) return;"
+  , "    gesture = { tree: tree, z0: cur[tree.name] };"
+  , "    e.preventDefault();"
+  , "  }, true);"
+  , "  document.addEventListener('gesturechange', function(e){"
+  , "    if (!gesture || pinch) return;"
+  , "    e.preventDefault();"
+  , "    zoomTo(gesture.tree, gesture.z0 * e.scale, e.clientY);"
+  , "  }, true);"
+  , "  document.addEventListener('gestureend', function(e){"
+  , "    if (!gesture) return;"
+  , "    e.preventDefault();"
+  , "    save(gesture.tree.name);"
+  , "    gesture = null;"
+  , "  }, true);"
+  , "  var wheelSave = null;"
+  , "  document.addEventListener('wheel', function(e){"
+  , "    if (!e.ctrlKey || gesture || pinch) return;"
+  , "    var tree = treeOf(e.target);"
+  , "    if (!tree) return;"
+  , "    e.preventDefault();"
+  , "    zoomTo(tree, cur[tree.name] * Math.exp(-e.deltaY / 100), e.clientY);"
+  , "    clearTimeout(wheelSave);"
+  , "    wheelSave = setTimeout(function(){ save(tree.name); }, 300);"
+  , "  }, { capture: true, passive: false });"
+  , ""
+  , "  window.LeksahTreeZoom = {"
+  , "    get: function(name){ return cur[name]; },"
+  , "    set: function(name, z){"
+  , "      if (!(name in cur)) return;"
+  , "      cur[name] = clamp(z); apply(name); save(name);"
+  , "    },"
+  , "    reset: function(name){"
+  , "      (name ? [name] : TREES).forEach(function(n){ cur[n] = DEFAULT; apply(n); save(n); });"
+  , "    },"
+  , "    touchOnly: touchOnly"
+  , "  };"
   , "})();"
   ]
 

@@ -58,6 +58,8 @@ import Network.WebSockets
 import Control.Concurrent (ThreadId)
 import Data.IORef (IORef)
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
+import Data.Int (Int64)
+import qualified System.IO as IO
 import System.IO.Unsafe (unsafePerformIO)
 
 import Language.Javascript.JSaddle (askJSM)
@@ -76,12 +78,19 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
             conn <- acceptRequest pending_conn
             initMsg <- receiveDataMessage conn
             case textOf initMsg of
-                Just "" -> withBatchSender (sendTextData conn . encode) $ \publishBatch -> do
+                Just "" -> do
+                  stats <- newPageStats
+                  let sendBatch b = do
+                          let bytes = encode b
+                          countIn (psSent stats) (LBS.length bytes)
+                          sendTextData conn bytes
+                  withBatchSender sendBatch $ \publishBatch -> do
                     ctxVar <- newEmptyMVar
                     rec (processResult, processSyncResult, start) <- runJavaScript publishBatch $ do
                             ctx <- contextId <$> askJSM
                             liftIO . void $ tryPutMVar ctxVar ctx
                             let syncKey = T.pack (show ctx)
+                            liftIO $ atomicModifyIORef' pageStats (\m -> (M.insert syncKey stats m, ()))
                             liftIO $ atomicModifyIORef' syncHandlers (\m -> (M.insert syncKey processSyncResult m, ()))
                             liftIO $ atomicModifyIORef' asyncHandlers (\m -> (M.insert syncKey processResult m, ()))
                             liftIO $ sendTextData conn (encode syncKey)
@@ -96,18 +105,22 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                         waitTillClosed conn
                         stillBuilding <- readIORef building
                         if stillBuilding then throwTo me ConnectionGone else return ()
+                        tryReadMVar ctxVar >>= mapM_ (\ctx -> atomicModifyIORef' pageStats (\m -> (M.delete (T.pack (show ctx)) m, ())))
                         tryReadMVar ctxVar >>= mapM_ connectionClosed
                         void (tryPutMVar closed ())
                     start `catch` \ConnectionGone -> return ()
                     writeIORef building False
+                    logPageStats stats
                     readMVar closed
                 Just syncKey ->
                     M.lookup (T.decodeUtf8 $ LBS.toStrict syncKey) <$> readIORef syncHandlers >>= \case
                       Nothing -> error "jsaddle missing sync message handler"
-                      Just processResult ->
+                      Just processResult -> do
+                        mstats <- M.lookup (T.decodeUtf8 $ LBS.toStrict syncKey) <$> readIORef pageStats
                         forever $
                           receiveDataMessage conn >>= \msg -> case textOf msg of
-                              Just t ->
+                              Just t -> do
+                                  mapM_ (\st -> countIn (psReplies st) (LBS.length t)) mstats
                                   case decode t of
                                       Nothing -> error $ "jsaddle Results decode failed : " <> show t
                                       Just r  -> processResult r
@@ -231,4 +244,35 @@ notePong = do
     case mc of
         Nothing -> return ()
         Just c  -> getCurrentTime >>= writeIORef c
+-- | What a page's build cost on the wire: how long it took, what went to the
+-- browser (jsaddle batches) and what came back (results; each one is a round
+-- trip the build may have waited on).  Logged once the build returns, so a
+-- slow start on a phone can be put down to bytes or to round trips.
+data PageStats = PageStats
+    { psStart   :: UTCTime
+    , psSent    :: IORef (Int, Int64)   -- ^ batches, bytes
+    , psReplies :: IORef (Int, Int64)   -- ^ results, bytes
+    }
+
+-- | The stats of each page still connected, by jsaddle context, so the
+-- page's second socket (its results) can count into them.
+{-# NOINLINE pageStats #-}
+pageStats :: IORef (M.Map T.Text PageStats)
+pageStats = unsafePerformIO (newIORef M.empty)
+
+newPageStats :: IO PageStats
+newPageStats = PageStats <$> getCurrentTime <*> newIORef (0, 0) <*> newIORef (0, 0)
+
+countIn :: IORef (Int, Int64) -> Int64 -> IO ()
+countIn r n = atomicModifyIORef' r (\(c, b) -> ((c + 1, b + n), ()))
+
+logPageStats :: PageStats -> IO ()
+logPageStats st = do
+    now <- getCurrentTime
+    (sc, sb) <- readIORef (psSent st)
+    (rc, rb) <- readIORef (psReplies st)
+    let ms = round (1000 * realToFrac (diffUTCTime now (psStart st)) :: Double) :: Int
+    IO.hPutStrLn IO.stderr $ "LEK page build over the websocket: " <> show ms <> " ms, "
+        <> show sc <> " batches (" <> show (sb `div` 1024) <> " KB) sent, "
+        <> show rc <> " results (" <> show (rb `div` 1024) <> " KB) back"
 #endif

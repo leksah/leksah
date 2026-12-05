@@ -134,6 +134,15 @@ While a terminal is on screen, a key bar at the bottom has the keys a phone
 keyboard lacks: show/hide the keyboard, Esc, Tab, a sticky Ctrl (it applies
 to the next key), arrows that repeat while held, and Enter.
 
+Pinch the Workspace or tmux tree to zoom it; each tree keeps its own size,
+remembered on the phone. On a touch-only screen the trees start at 120%, so
+their rows are big enough to tap. (On the Mac, a trackpad pinch or a
+ctrl-scroll does the same.)
+
+A phone loads the editor and terminal code (about 1.8 MB) as ordinary files
+that it caches, so only the first launch after a leksah update fetches it.
+leksah's websocket traffic is compressed too.
+
 On first launch, iOS asks for permission to find devices on the local
 network. Allow it, or the app cannot reach the Mac.
 
