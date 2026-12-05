@@ -36,7 +36,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import Control.Concurrent.STM (atomically, readTChan, readTVarIO)
 import GHC.Conc.Sync (labelThread)
 import IDE.Web.RestartRequest (setRestartHandler)
-import Control.Exception (SomeException, catch, evaluate, try)
+import Control.Exception (SomeException, catch, evaluate, finally, try)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.Stats
        (getRTSStats, getRTSStatsEnabled, RTSStats(..), GCDetails(..))
@@ -74,7 +74,7 @@ import Data.Map (Map)
 import qualified Data.Set as S
        (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList, toAscList, union)
 import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
-import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
+import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import System.Timeout (timeout)
 import Data.Text (Text)
 import qualified Data.Text as T (pack, unpack, unlines, isPrefixOf, null, intercalate, breakOn, breakOnEnd, drop, dropEnd, length, take, stripPrefix, takeWhile, all, splitOn, replace, concatMap, singleton, dropWhile)
@@ -151,7 +151,7 @@ import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
 import IDE.Web.WarpJSaddle (jsaddleOrWatched, notePageBuilt)
-import IDE.Web.RemoteAccess (localGate, serveLeksah)
+import IDE.Web.RemoteAccess (localGate, serveLeksah, serveRemoteWhenFree)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
 import GHCJS.DOM.Debug (addDebugMenu)
@@ -1522,17 +1522,40 @@ mintRemoteWindow app = do
 -- window, terminals and all.  Each claim gets a new generation: the old
 -- connection's 'remoteWindowGone' (often noticed AFTER the new one claims
 -- the window) then leaves the window alone.
-claimRemoteWindow :: App -> Maybe WindowId -> IO (WindowId, Int)
-claimRemoteWindow app prev = do
+--
+-- Never another page's window.  The id is only taken back from a page told
+-- it in THIS run ('remoteRunId': ids start again from 1 after a restart, so
+-- a phone remembering window 2 would otherwise claim a window just given to
+-- another phone), and a window still connected only by the page that last
+-- claimed it (@page@, the page's own id: a second tab on the same phone
+-- shares its localStorage).  A window whose connection has gone is anyone's
+-- who remembers it — a phone whose app was relaunched is a new page.
+claimRemoteWindow :: App -> Maybe WindowId -> Text -> IO (WindowId, Int)
+claimRemoteWindow app prev page = do
   ui <- readCell (appUi app)
+  owners <- readIORef remotePagesRef
   wid <- case prev of
-    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww -> do
+    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww
+           , _wwOffline ww || M.lookup w owners == Just page -> do
       modifyCell (appUi app) (webWindows %~ M.adjust (\x -> x { _wwOffline = False }) w)
       return w
     _ -> mintRemoteWindow app
+  atomicModifyIORef' remotePagesRef (\m -> (M.insert wid page m, ()))
   gen <- atomicModifyIORef' remoteGensRef $ \m ->
     let g = maybe 0 (+ 1) (M.lookup wid m) in (M.insert wid g m, g)
   return (wid, gen)
+
+-- | The page that last claimed each remote window ('claimRemoteWindow').
+{-# NOINLINE remotePagesRef #-}
+remotePagesRef :: IORef (Map WindowId Text)
+remotePagesRef = unsafePerformIO (newIORef M.empty)
+
+-- | This run of leksah, as pages are told it with their window id: an id
+-- remembered from an earlier run names nothing ('claimRemoteWindow').
+{-# NOINLINE remoteRunId #-}
+remoteRunId :: Text
+remoteRunId = unsafePerformIO $
+  T.pack . show . (round :: Double -> Integer) . (* 1000) . realToFrac <$> getPOSIXTime
 
 -- | Generation of each remote window's latest connection ('claimRemoteWindow').
 {-# NOINLINE remoteGensRef #-}
@@ -1601,6 +1624,7 @@ remoteWindowGone app wid gen = do
 dropRemoteWindow :: App -> WindowId -> IO ()
 dropRemoteWindow app wid = do
   unregisterWindowBridge wid
+  atomicModifyIORef' remotePagesRef (\m -> (M.delete wid m, ()))
   prev <- atomicModifyIORef' remoteKeyPrevRef (\m -> (M.delete wid m, M.lookup wid m))
   modifyCell (appUi app) $ \ui ->
     let rest = M.delete wid (ui ^. webWindows)
@@ -1964,16 +1988,26 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- back from another app, from sleep, after a restart of its page: see
   -- 'claimRemoteWindow'), and did it load the editor and terminal bundles
   -- itself ('remoteIndexHtml')?
+  -- The page's own id lives in sessionStorage: one per tab, kept across a
+  -- reload of it.
   pageInfo <- T.splitOn "|" <$> (valToText =<< eval
     ("location.protocol + '|' + (window.leksahBundlesPreloaded ? '1' : '') + '|'"
-      <> " + (location.protocol === 'https:' ? (localStorage.getItem('leksahRemoteWindow') || '') : '')" :: Text))
+      <> " + (location.protocol === 'https:' ? (localStorage.getItem('leksahRemoteWindow') || '') + '|'"
+      <> "   + (sessionStorage.getItem('leksahPageId') || (function(){"
+      <> "        var id = Date.now().toString(36) + Math.random().toString(36).slice(2);"
+      <> "        sessionStorage.setItem('leksahPageId', id); return id; })()) : '')" :: Text))
   let remote = take 1 pageInfo == ["https:"]
       bundlesPreloaded = take 1 (drop 1 pageInfo) == ["1"]
 #endif
+  -- "RUN:ID", from 'remoteRunId'; an id from another run (or the old bare
+  -- form) is no id at all.
   let prevRemote = if not remote then Nothing else
-        WindowId <$> (readMaybe . T.unpack =<< listToMaybe (drop 2 pageInfo))
+        case T.splitOn ":" <$> listToMaybe (drop 2 pageInfo) of
+          Just [run, n] | run == remoteRunId -> WindowId <$> readMaybe (T.unpack n)
+          _ -> Nothing
+      pageId = fromMaybe "" (listToMaybe (drop 3 pageInfo))
   (wid, remoteGen) <- liftIO $ if remote
-    then claimRemoteWindow app prevRemote
+    then claimRemoteWindow app prevRemote pageId
     else (\w -> (w, 0)) <$> maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
   -- This window's lifetime ("IDE.Web.WindowScope"): the native close path
   -- closes it ('closeWindowNetwork'), which unsubscribes the network from the
@@ -1993,7 +2027,7 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- ('remoteWindowGone'), so it can come back to it.
   when remote . liftIO . onScopeClose scope $ remoteWindowGone app wid remoteGen
   when remote . void . eval $ "localStorage.setItem('leksahRemoteWindow', '"
-    <> T.pack (show (case wid of WindowId n -> n)) <> "')"
+    <> remoteRunId <> ":" <> T.pack (show (case wid of WindowId n -> n)) <> "')"
   -- A phone served by the Mac app has neither the Mac's native menu bar nor
   -- its title bar: it gets the web menu (☰), and no room is left for the
   -- traffic-light buttons.
@@ -2611,7 +2645,12 @@ startJSaddle p runJs jsm = do
         bind s (SockAddrInet 0 (tupleToHostAddress (127,0,0,1)))
         listen s 1024
         pn <- socketPort s
-        return (fromIntegral pn, runSettingsSocket (setTimeout 3600 defaultSettings) s . localGate)
+        -- The remote-access listener as well, on the usual port's
+        -- 'remotePort', as soon as the predecessor lets go of it.
+        return (fromIntegral pn, \app -> do
+          rtid <- forkIO (serveRemoteWhenFree leksahPort app)
+          runSettingsSocket (setTimeout 3600 defaultSettings) s (localGate app)
+            `finally` killThread rtid)
   -- ghci mode: killing the warp thread closes the listener (warp brackets the
   -- bind), so a fresh :main after :reload can rebind it.
   -- Watched ('IDE.Web.WarpJSaddle'): a phone on the remote-access port is a

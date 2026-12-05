@@ -346,7 +346,17 @@ class MainActivity : Activity() {
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {}
 
         override fun onPageCommitVisible(view: WebView, url: String) {
-            if (url.startsWith("https:")) showStatus("Loading leksah…", "Signed in. Fetching leksah's page.")
+            if (!url.startsWith("https:")) return
+            // The page's certificate, checked again: the pin decides, not
+            // whether the system (or onReceivedSslError) let it through.
+            val cert = view.certificate
+            if (cert == null || !pinned(Uri.parse(url).host, cert)) {
+                view.stopLoading()
+                view.loadUrl("about:blank")
+                notPaired(Uri.parse(url).host)
+                return
+            }
+            showStatus("Loading leksah…", "Signed in. Fetching leksah's page.")
         }
 
         override fun onPageFinished(view: WebView, url: String) {
@@ -358,19 +368,15 @@ class MainActivity : Activity() {
         // (by SHA-256 fingerprint) and the host is leksah's.  WebView then
         // remembers the decision for that host and certificate, websocket
         // included.
+        // No certificate authority is trusted (network_security_config.xml),
+        // so every connection comes here, websocket included.
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-            val paired = prefs.getString(KEY, null)?.let { Uri.parse(it) }
-            val pin = paired?.getQueryParameter("leksah-cert")?.lowercase()
             val host = Uri.parse(error.url).host
-            val fp = fingerprint(error.certificate)
-            if (pin != null && fp == pin && host.equals(paired.host, ignoreCase = true)) {
+            if (pinned(host, error.certificate)) {
                 handler.proceed()
             } else {
                 handler.cancel()
-                showProblem("The leksah at $host is not the one this phone paired with: its " +
-                    "certificate is different. If you reset remote access (leksah-cmd remote " +
-                    "reset), pair again; otherwise something on the network may be pretending " +
-                    "to be your computer.")
+                notPaired(host)
             }
         }
 
@@ -470,6 +476,21 @@ class MainActivity : Activity() {
     }
 
     // SHA-256 of the certificate's DER bytes, lower-case hex.
+    // Is this the certificate the pairing URL names (by SHA-256 fingerprint),
+    // on the host it names?
+    private fun pinned(host: String?, cert: SslCertificate): Boolean {
+        val paired = prefs.getString(KEY, null)?.let { Uri.parse(it) } ?: return false
+        val pin = paired.getQueryParameter("leksah-cert")?.lowercase() ?: return false
+        return fingerprint(cert) == pin && host.equals(paired.host, ignoreCase = true)
+    }
+
+    private fun notPaired(host: String?) {
+        showProblem("The leksah at $host is not the one this phone paired with: its " +
+            "certificate is different. If you reset remote access (leksah-cmd remote " +
+            "reset), pair again; otherwise something on the network may be pretending " +
+            "to be your computer.")
+    }
+
     private fun fingerprint(cert: SslCertificate): String? {
         val der = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             cert.x509Certificate?.encoded

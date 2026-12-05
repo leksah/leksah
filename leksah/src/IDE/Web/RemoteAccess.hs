@@ -48,6 +48,7 @@ module IDE.Web.RemoteAccess
   () where
 #else
   ( serveLeksah
+  , serveRemoteWhenFree
   , localGate
   , remoteGate
   , remotePort
@@ -63,8 +64,8 @@ module IDE.Web.RemoteAccess
   , isLoopback
   ) where
 
-import Control.Concurrent (forkIO, killThread)
-import Control.Exception (IOException, SomeException, catch, finally)
+import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Exception (IOException, SomeException, bracket, catch, finally, try)
 import Crypto.Hash (SHA256(..), hashWith)
 import Crypto.Random (getRandomBytes)
 import qualified Data.Map.Strict as M
@@ -81,7 +82,9 @@ import Data.PEM (pemContent, pemParseBS)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Network.HTTP.Types as H
-import Network.Socket (SockAddr(..), hostAddressToTuple, hostAddress6ToTuple)
+import Network.Socket
+       (Family(..), SockAddr(..), SocketType(..), bind, close, defaultProtocol,
+        hostAddressToTuple, hostAddress6ToTuple, socket)
 import qualified Network.Wai as W
 import Network.Wai.Handler.Warp
        (defaultSettings, runSettings, setHost, setPort, setTimeout)
@@ -104,6 +107,26 @@ serveLeksah p app = do
   runSettings (setHost "127.0.0.1" . setPort p $ setTimeout 3600 defaultSettings)
               (localGate app)
     `finally` mapM_ killThread rtid
+
+-- | The HTTPS listener of a handoff successor ("IDE.Web.Handoff"), which
+-- serves its own UI on a port of its own while its predecessor still holds
+-- @'remotePort' p@: wait for the port to come free (the predecessor retires
+-- once this instance's UI is up), then listen.  Phones reconnect to it.
+-- Gives up after 5 minutes, saying so.
+serveRemoteWhenFree :: Int -> W.Application -> IO ()
+serveRemoteWhenFree p app = readRemoteToken >>= mapM_ (const (go (0 :: Int)))
+  where
+    go n = do
+      free <- portFree
+      if free then serveRemote p app
+      else if n >= 600
+        then IO.hPutStrLn IO.stderr $ "LEK remote access: port " <> show (remotePort p)
+               <> " still in use after 5 minutes; no HTTPS listener this run"
+        else threadDelay 500000 >> go (n + 1)
+    -- Bindable now (all interfaces, as 'serveRemote' binds it)?
+    portFree = either (\(_ :: IOException) -> False) (const True) <$> try
+      (bracket (socket AF_INET Stream defaultProtocol) close $ \s ->
+         bind s (SockAddrInet (fromIntegral (remotePort p)) 0))
 
 -- | The HTTPS listener for other machines.
 --
