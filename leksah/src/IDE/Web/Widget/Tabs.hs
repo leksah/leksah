@@ -36,7 +36,7 @@ import Reflex
        (foldDyn, holdDyn, holdUniqDyn, listViewWithKey, listWithKey, switchDyn,
         mergeMap, mergeWith, leftmost, attachWith, attachWithMaybe, current,
         ffilter, fmapMaybe, constDyn, Dynamic, sample, updated, never,
-        switchHold, ffor)
+        switchHold, ffor, tag, getPostBuild)
 import Reflex.Dom.Core
        (elDynAttr', elAttr, blank, (=:),
         divClass, Event, domEvent, EventName(..), dyn, _element_raw)
@@ -309,9 +309,25 @@ tabsWidget lazyBars initialTabs initialVisibleTabs wide0OrderD openTabE closeTab
       closeBtnE    = fmapMaybe (\(_, ks) -> if null ks then Nothing else Just ks) tabBtnE
   -- Render the tab bodies, capturing each one's mouse-down so we know which pane
   -- is active (the find bar routes to it; this replaces a JS focus callback).
+  -- With @lazyBars@ (a phone, always in narrow mode), only ONE area is on
+  -- screen: the area of the pane activated last, the editor area until then
+  -- (the same rule as Main's narrow-show class).  Each area has a visible tab,
+  -- but only the shown area's counts for building it lazily: otherwise the
+  -- side and bottom bars' visible tabs (Agents, Changes, …) were built at
+  -- startup behind the pane on screen, and the flipper waited for them.
+  shownAreaPb <- getPostBuild
+  let activeAreaD = (\vis mk -> listToMaybe [ a | (a, k') <- M.toList vis, Just k' == mk ])
+                      <$> visibleTabs <*> activePane
+  shownAreaD <- holdUniqDyn =<< holdDyn "wide0"
+                  (fmapMaybe id (leftmost [ updated activeAreaD
+                                          , tag (current activeAreaD) shownAreaPb ]))
   tabResultsD <- listWithKey tabsD $ \k v -> do
     gridAreaD <- holdUniqDyn $ fst <$> v
     visibleD <- holdUniqDyn $ S.member k <$> allVisibleTabs
+    -- Visible for building purposes ('lazyBars': visible AND in the shown area).
+    shownD <- if lazyBars
+      then holdUniqDyn $ (\vis a g -> vis && a == g) <$> visibleD <*> shownAreaD <*> gridAreaD
+      else return visibleD
     -- Is this the window's active (most-recently-focused) tab?  Drives the
     -- 'tab-active' class, which is the per-window gate for the pane chrome's
     -- active ring (exactly one lit ring per OS window; see terminalCss
@@ -356,11 +372,11 @@ tabsWidget lazyBars initialTabs initialVisibleTabs wide0OrderD openTabE closeTab
       -- one pane is shown at a time, and the boot-time side effects run in
       -- the Mac's own window anyway.
       area0 <- sample (current gridAreaD)
-      vis0  <- sample (current visibleD)
+      vis0  <- sample (current shownD)
       if (area0 /= "wide0" && not lazyBars) || vis0
         then mkTab k selectedE (snd <$> v)
         else do
-          mountedD <- holdUniqDyn =<< foldDyn (||) False (updated visibleD)
+          mountedD <- holdUniqDyn =<< foldDyn (||) False (updated shownD)
           evE <- dyn $ ffor mountedD $ \m ->
               if m then mkTab k selectedE (snd <$> v) else return never
           switchHold never evE
