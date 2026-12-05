@@ -179,8 +179,7 @@ closeWindowMerge quit wid = withApp $ \app -> do
                       target = case u ^. activeWindow of
                                  Just a | a /= wid, M.member a rest -> a
                                  _ -> fst (M.findMin rest)
-                      -- (a tab both showed — a shared terminal — once)
-                      merge tw = tw & wwWide0  %~ (\w0 -> w0 ++ filter (`notElem` w0) (cl ^. wwWide0))
+                      merge tw = tw & wwWide0  %~ (++ cl ^. wwWide0)
                                     & wwActive %~ (<|> cl ^. wwActive)
                   in u & webWindows   .~ M.adjust merge target rest
                        & activeWindow .~ Just target

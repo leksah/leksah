@@ -295,7 +295,7 @@ import IDE.Web.TerminalInput
        (setActiveTerminal, setActiveConvertible, setActiveViewSplit,
         setActiveSplitWindow,
         selectSplitActiveTerminal, focusTerminalPane, dispatchTmuxPrefix,
-        getActiveTerminal, stopCCFor, stopCCForTab)
+        getActiveTerminal, stopCCFor)
 import IDE.Web.SnapRequest (SnapReq(..))
 import IDE.Web.TmuxServer
        (TmuxServer(..), serverOfTabKey, rawTmuxId, qualifyTmuxId, tmuxOutOn, tmuxCmdOn,
@@ -1498,10 +1498,9 @@ freshWindowsRef :: IORef (S.Set WindowId)
 freshWindowsRef = unsafePerformIO (newIORef S.empty)
 
 -- | A window for a page on another machine (a phone, over the HTTPS
--- remote-access port).  Never the Mac's window 0: a phone given window 0
--- would share it with the Mac (one active tab, one tmux control client
--- between them, each replacing the other's), and a terminal it opens could
--- never be SHARED, since sharing is between windows.  It starts at 100%
+-- remote-access port): one more leksah window.  Never the Mac's window 0: a
+-- phone given window 0 would fight the Mac over it (one active tab, one tmux
+-- control client between them, each replacing the other's).  It starts at 100%
 -- zoom whatever the Mac's window uses, and as the key window, since the
 -- user is touching it.
 mintRemoteWindow :: App -> IO WindowId
@@ -1512,10 +1511,9 @@ mintRemoteWindow app = do
        & activeWindow ?~ wid
   return wid
 
--- | A remote window's connection has gone: forget the window.  Its tabs are
--- not merged anywhere; a terminal that only the phone showed is put back on
--- a remaining window by 'syncLwTabs' (its tmux session lives on), and one
--- the Mac shared simply stays where it is.
+-- | A remote window's connection has gone: forget the window.  Its terminals
+-- are put back on a remaining window by 'syncLwTabs' (their tmux sessions
+-- live on).
 dropRemoteWindow :: App -> WindowId -> IO ()
 dropRemoteWindow app wid = do
   unregisterWindowBridge wid
@@ -1552,16 +1550,6 @@ moveTabTo w k = M.mapWithKey $ \wid' ww ->
          in ww { _wwWide0 = w0'
                , _wwActive = if _wwActive ww == Just k then listToMaybe w0' else _wwActive ww }
 
--- | Show wide0 tab @k@ in window @w@ as well, as its new MRU-front active tab,
--- leaving it in whichever windows already show it: a SHARED tab.  An agent
--- card clicked on the phone for an agent the Mac shows gets this, not
--- 'moveTabTo' — both screens show the same terminal (one tmux window, with a
--- control client per OS window, sized to the smaller view: see
--- 'IDE.Web.TmuxCC.ccResizeWindow').  Only for terminal tabs.
-shareTabTo :: WindowId -> TabKey -> Map WindowId WebWindow -> Map WindowId WebWindow
-shareTabTo w k = M.adjust
-  (\ww -> ww { _wwWide0 = k : filter (/= k) (_wwWide0 ww), _wwActive = Just k }) w
-
 -- | Float an already-owned wide0 tab to the MRU-front of window @w@ and make it
 -- active.  No-op if @w@ doesn't own @k@ (so activating a side/bottom tab is safe).
 activateWide0 :: WindowId -> TabKey -> Map WindowId WebWindow -> Map WindowId WebWindow
@@ -1580,10 +1568,7 @@ closeWide0 w ks = M.adjust
                               then listToMaybe w0' else _wwActive ww }) w
 
 -- | The user's pick from the ⌘W terminal pane close menu.
--- (TCUnshare: only offered for a tab another OS window shows too — it takes
--- the tab off THIS window and leaves the terminal, and the other window's
--- view of it, alone.)
-data TermCloseChoice = TCKill | TCHide | TCMove | TCUnshare | TCCancel deriving Eq
+data TermCloseChoice = TCKill | TCHide | TCMove | TCCancel deriving Eq
 
 -- | Each OS window gets its own vivid, stable hue derived from its id (golden-ish
 -- step for good separation).  Used for the flipper border and the per-entry
@@ -6773,7 +6758,7 @@ main showMenubar macTitlebar wid ctx = mdo
   -- A page with no native window behind it (a phone, a browser tab) never
   -- hears from MacMenu/GtkApp that it became key, so it claims key itself when
   -- the user touches or focuses it.  Without this, requests routed to the key
-  -- window (an agent card's bring/share, the keymap bridge) would be served by
+  -- window (an agent card's "bring here", the keymap bridge) would be served by
   -- the Mac's window even though the tap came from the phone.  Native windows
   -- get the same claim; it agrees with what the native side sets.
   (pageTouchedE, firePageTouched) <- newTriggerEvent
@@ -7702,30 +7687,17 @@ main showMenubar macTitlebar wid ctx = mdo
           [ w | Just k <- [termTabKey lws key]
               , (w, ww) <- M.toList wws, k `elem` _wwWide0 ww ]
         -- A "bring here" request ('requestBringTerm': an agent-card click)
-        -- is the exception: the key window — the one clicked in — serves it.
-        termRequestBE = attachWithMaybe
+        -- is the exception: the key window — the one clicked in — serves it,
+        -- so the tab moves over to it.  (A phone is a window like any other:
+        -- tap an agent there and its terminal moves to the phone.)
+        termRequestE = attachWithMaybe
           (\(wws, lws, iAmKey) (bring, key) -> case tabOwner wws lws key of
-              _ | bring  -> if iAmKey       then Just (bring, key) else Nothing
-              Just owner -> if owner == wid then Just (bring, key) else Nothing
-              Nothing    -> if iAmKey       then Just (bring, key) else Nothing)
+              _ | bring  -> if iAmKey       then Just key else Nothing
+              Just owner -> if owner == wid then Just key else Nothing
+              Nothing    -> if iAmKey       then Just key else Nothing)
           ((,,) <$> current webWindowsD <*> current leksahWindowsD'
                 <*> current windowKeyD)
           termRequestE0
-        termRequestE = snd <$> termRequestBE
-        -- …and a "bring here" for a terminal another window already shows is
-        -- SHARED with it ('shareTabTo'), not moved: tap an agent on the phone
-        -- and the Mac keeps showing it too, both views of one terminal.
-        sharedTabOf wws lws (bring, key) = do
-          guard bring
-          k@(LeksahWinKey _) <- termTabKey lws key
-          guard (or [ k `elem` _wwWide0 ww | (w, ww) <- M.toList wws, w /= wid ])
-          Just k
-        termShareE = attachWithMaybe (\(wws, lws) r -> sharedTabOf wws lws r)
-          ((,) <$> current webWindowsD <*> current leksahWindowsD') termRequestBE
-        -- (every other request opens the tab here the usual way: 'moveTabTo')
-        termOpenE = attachWithMaybe
-          (\(wws, lws) r -> maybe (Just (snd r)) (const Nothing) (sharedTabOf wws lws r))
-          ((,) <$> current webWindowsD <*> current leksahWindowsD') termRequestBE
     -- Serving one while we are NOT the key window means the tab the user asked
     -- for lives over here: come forward, or "bring up" would be invisible.
     -- (Same move the cross-window flip makes for the window it selects into.)
@@ -10681,22 +10653,11 @@ main showMenubar macTitlebar wid ctx = mdo
           -- be killed — hiding relies on the local reconcile's hidden list.
           -- (the same for a remote pane: its hide goes in the same hidden
           -- list, honoured by its host's reconcile)
-          -- A tab another OS window shows too (shared: 'shareTabTo') can just
-          -- be closed HERE, first and the default: the terminal stays, and so
-          -- does the other window's view of it.
-          wins <- sample (current webWindowsD)
-          mine <- sample (current myWinD)
-          let shared = case _wwActive mine of
-                Just k@(LeksahWinKey _) ->
-                  or [ k `elem` _wwWide0 ww | (w, ww) <- M.toList wins, w /= wid ]
-                _ -> False
-              here = [ (TCUnshare, "Close Here (it stays on the other screen)") | shared ]
-              opts | multi     = here <>
-                                 [ (TCHide,   "Hide Window")
+          let opts | multi     = [ (TCHide,   "Hide Window")
                                  , (TCKill,   "Kill Pane")
                                  , (TCMove,   "Move Pane to Hidden Window")
                                  , (TCCancel, "Cancel Close") ]
-                   | otherwise = here <> [ (TCHide, "Hide"), (TCKill, "Kill"), (TCCancel, "Cancel Close") ]
+                   | otherwise = [ (TCHide, "Hide"), (TCKill, "Kill"), (TCCancel, "Cancel Close") ]
               nOpt = length opts
           pb <- getPostBuild
           rec
@@ -10740,16 +10701,6 @@ main showMenubar macTitlebar wid ctx = mdo
         termHideE = fmapMaybe (\(ch,s,p) -> if ch == TCHide then Just (s, p)  else Nothing) menuChoiceE
 
         termMoveE = fmapMaybe (\(ch,s,p) -> if ch == TCMove then Just (s, p)  else Nothing) menuChoiceE
-        -- Close Here: this window's (shared) tab goes; the terminal stays.
-        unshareTabE = fmapMaybe id . tag (_wwActive <$> current myWinD) $
-                        ffilter (\(ch, _, _) -> ch == TCUnshare) menuChoiceE
-    -- …and this window's control client for it with it (reflex gives the
-    -- widget no destructor): its size leaves the shared window, which is
-    -- refitted to the other view.
-    performEvent_ $ ffor unshareTabE $ \case
-        LeksahWinKey lw -> let WindowId n = wid in
-          liftIO . void . forkIO $ stopCCForTab lw ("w" <> T.pack (show n))
-        _ -> return ()
     -- Kill: just kill the pane (it vanishes from the live tree → flipper/tabs).
     -- (A remote pane's host tree is re-polled at once, so its windows follow.)
     performEvent_ $ ffor termKillE $ \p -> liftIO . void . forkIO $ do
@@ -10919,7 +10870,7 @@ main showMenubar macTitlebar wid ctx = mdo
                       mlw)
               lwsB newTermE
           , attachWith openInWide0 lwsB editTermSidE
-          , attachWith openInWide0 lwsB termOpenE
+          , attachWith openInWide0 lwsB termRequestE
           , attachWith openInWide0 lwsB remoteOpenKeyE
           , (\k -> TerminalKey k =: ("wide0", Just ())) <$> remoteFailE
           , attachWith (\(lws, tree) (s, mw) -> openOwnerWide0 lws tree s mw)
@@ -11849,10 +11800,6 @@ main showMenubar macTitlebar wid ctx = mdo
       <> ((\m -> [overUi (\i -> i & webWindows %~ \wins ->
                     foldl' (\ws k -> moveTabTo wid (topKey i k) ws) wins (M.keys m))]) <$> openTabsE)
       <> ((\ks -> [overUi (webWindows %~ closeWide0 wid ks)]) <$> closeTabsE)
-      -- A shared terminal: opened here as well as where it is ('termShareE'),
-      -- and closed here only ('unshareTabE').
-      <> ((\k -> [overUi (webWindows %~ shareTabTo wid k)]) <$> termShareE)
-      <> ((\k -> [overUi (webWindows %~ closeWide0 wid [k])]) <$> unshareTabE)
       -- A closed tab of a window on a REMOTE session takes the window with it:
       -- nothing else would (the local reconcile never touches it, and its
       -- session lives on), and 'syncLwTabs' would put the tab straight back.

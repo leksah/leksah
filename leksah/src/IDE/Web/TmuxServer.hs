@@ -287,13 +287,10 @@ viewerAttachScript = concat
   , "if [ -n \"$S\" ]; then exec \"$T\" -L \"$S\" -C attach-session -t \"=$v\"; "
   , "else exec \"$T\" -C attach-session -t \"=$v\"; fi" ]
 
--- | The script that sizes a window several views show (other leksahs, or
--- several OS windows of one) to the smallest size any of them wants: each
--- records its wanted size on the window as
--- @\@leksah_size_VIEWER-wN = "WxH SESSION CLIENT"@
--- ('IDE.Web.TmuxCC.ccResizeWindow'), and an entry whose control client has
--- gone (an older leksah's, naming no client: whose session has no client any
--- more) is dropped.  So no
+-- | The script that sizes a window several leksahs show to the smallest size
+-- any of them wants: each records its wanted size on the window as
+-- @\@leksah_size_VIEWER = "WxH SESSION"@ ('IDE.Web.TmuxCC.ccResizeWindow'),
+-- and an entry whose session has no client any more is dropped.  So no
 -- leksah's view of a shared window is ever cut off; the larger one has unused
 -- space.  Kept at @~\/.leksah\/fit-window.sh@ on the machine the tmux server
 -- runs on ('installFitScript' here, 'remoteViewerAttach' there), run there by
@@ -302,8 +299,7 @@ viewerAttachScript = concat
 fitWindowScript :: String
 fitWindowScript = unlines
   [ "# leksah: size each shared tmux window to the smallest size wanted by the"
-  , "# views showing it (@leksah_size_VIEWER = \"WxH SESSION [CLIENT]\", dropped"
-  , "# once that control client has gone - or, with no client named, once that"
+  , "# leksahs showing it (@leksah_size_VIEWER = \"WxH SESSION\", dropped once that"
   , "# session has no client).  $1: a window id; none: every window."
   , "# (The tmux to run: the one leksah found on this machine, which may be a"
   , "# nix-built one off PATH - see fit-window.tmux.)"
@@ -318,13 +314,8 @@ fitWindowScript = unlines
   , "  opts=$(tmux show-options -w -t \"$w\" 2>/dev/null | grep '^@leksah_size_')"
   , "  [ -n \"$opts\" ] || return 0"
   , "  while read -r k v; do"
-  , "    v=${v#\\\"}; v=${v%\\\"}; sz=${v%% *}; s=${v#* }; c="
-  , "    case $s in *' '*) c=${s#* }; s=${s%% *};; esac"
-  , "    if [ -n \"$c\" ]; then"
-  , "      a=$(tmux list-clients -F '#{client_name}' 2>/dev/null | grep -cxF \"$c\")"
-  , "    else"
-  , "      a=$(tmux display-message -p -t \"=$s:\" '#{session_attached}' 2>/dev/null)"
-  , "    fi"
+  , "    v=${v#\\\"}; v=${v%\\\"}; sz=${v%% *}; s=${v#* }"
+  , "    a=$(tmux display-message -p -t \"=$s:\" '#{session_attached}' 2>/dev/null)"
   , "    if [ \"${a:-0}\" -gt 0 ]; then"
   , "      W=${sz%x*}; H=${sz#*x}"
   , "      if [ -z \"$mw\" ] || [ \"$W\" -lt \"$mw\" ]; then mw=$W; fi"

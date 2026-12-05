@@ -81,8 +81,8 @@ module IDE.Web.Widget.TerminalCC
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (newMVar, withMVar)
 import Control.Exception (AsyncException(ThreadKilled), throwIO)
-import Control.Lens ((^.), view)
-import Control.Monad (forM, forM_, forever, join, mfilter, unless, when, void)
+import Control.Lens ((^.))
+import Control.Monad (forM, forM_, forever, mfilter, unless, when, void)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as B64 (encode)
@@ -141,12 +141,11 @@ import IDE.Web.SplitLayout
 import IDE.Web.Widget.LwView (publishLwGeom, lwGeom, modifyLeksahWindow)
 import IDE.Web.SnapRequest (requestSnapPane)
 import IDE.Web.WindowScope (onCurrentScopeClose)
-import qualified IDE.Web.Model as Model (WindowId(..), TabKey(LeksahWinKey))
 import IDE.Web.TerminalInput
        (registerTerminalCC, unregisterTerminalCC, registerCCStop,
         unregisterCCStop, registerTerminalSplits,
         unregisterTerminalSplits, registerTerminalFocus, unregisterTerminalFocus,
-        isActiveTerminal, ccStopKey, localViewers)
+        isActiveTerminal)
 import IDE.Web.HostFlags (getBrowserHosted, flipHintText)
 import IDE.Web.JsaddleTunnel
        (registerTunnelSync, unregisterTunnelSync, tunnelSyncReply)
@@ -315,21 +314,10 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
     -- Id of this widget's control-client teardown registration (see
     -- registerCCStop), read back by the EvExit cleanup below.
     ccStopIdRef <- liftIO $ newIORef (0 :: Integer)
-    -- This OS window, for the control-client registry ('ccStopKey') and the
-    -- size this view wants for the tmux windows it shows ('ccResizeWindow'):
-    -- a tab two windows show (the Mac and the phone) has a client in each.
-    let Model.WindowId osWinN = cWindowId ctx
-        osWin = "w" <> T.pack (show osWinN)
-        sizeWho = "-" <> osWin
-        stopKey = ccStopKey lwId osWin
-    -- Clears the sizes this client set (filled in once it is up): run when it
-    -- stops, so a view that goes away never keeps the window at its size.
-    clearSizesRef <- liftIO $ newIORef (return () :: IO ())
-    -- The window closing (its browser gone: the phone locked, the page
-    -- closed) takes this client with it — nothing else would, and a client
-    -- left attached would keep a window it shared at the phone's size.
-    -- (Id-guarded: a later client for the same tab here is left alone.)
-    liftIO . onCurrentScopeClose $ readIORef ccStopIdRef >>= unregisterCCStop stopKey
+    -- When this OS window goes (a closed window, or a phone that
+    -- disconnected), its control client goes with it: nothing else would
+    -- detach a client whose terminal no other window opens again.
+    liftIO . onCurrentScopeClose $ readIORef ccStopIdRef >>= unregisterCCStop lwId
     -- Registration ids of this widget's TerminalInput registry entries (CC
     -- runner / split selector / focus callbacks): id-guarded so this widget's
     -- EvExit can never unregister a REPLACEMENT widget's entries for the same
@@ -397,14 +385,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
         -- the detach can't push a spurious %exit into a dead network.  Keyed by
         -- leksah window id — several leksah windows on one session each keep
         -- their own client by design.
-        showing <- getGlobalApp >>= \case
-          Nothing  -> return []
-          Just app -> do
-            wins <- view webWindows <$> readCell (appUi app)
-            return [ "w" <> T.pack (show n) | (Model.WindowId n, ww) <- M.toList wins
-                                              , Model.LeksahWinKey lwId `elem` _wwWide0 ww ]
-        myStopId <- registerCCStop lwId osWin showing
-                      (join (readIORef clearSizesRef) >> killThread drainTid >> stopCC cc)
+        myStopId <- registerCCStop lwId (killThread drainTid >> stopCC cc)
         writeIORef ccStopIdRef myStopId
         -- NB initialSync runs from the session widget below, NOT here: its
         -- layout events would race the widgetHold swap — the foldDyn that
@@ -589,22 +570,14 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- set-option round trip runs once per window, not once per
             -- resize step (a divider drag is a storm of clamp updates).
             manualWinsRef <- liftIO $ newIORef (S.empty :: S.Set WindowId)
-            -- On stop: drop this view's size from every window it clamps, and
-            -- refit them to the other views' (always the shared form: a lone
-            -- view's window just keeps its size, and its tab is going anyway).
-            liftIO . writeIORef clearSizesRef $ do
-                ws <- S.toList . S.fromList . M.elems <$> readIORef leafClampsRef
-                mapM_ (ccClearWindowSize cc sizeWho True) ws
             let clampLeaf :: LeafId -> Maybe (WindowId, Int, Int) -> IO ()
                 clampLeaf lid mb = withMVar clampLock $ \_ -> do
                     old <- atomicModifyIORef' leafClampsRef $ \m ->
                         ( maybe (M.delete lid m)
                                 (\(w', _, _) -> M.insert lid w' m) mb
                         , M.lookup lid m )
-                    -- (shown by another OS window too: sized to the smaller)
-                    shared <- (> 1) <$> localViewers lwId
                     let clearOld ow = do
-                            ccClearWindowSize cc sizeWho shared ow
+                            ccClearWindowSize cc ow
                             atomicModifyIORef' manualWinsRef $ \s ->
                                 (S.delete ow s, ())
                     case (old, mb) of
@@ -615,7 +588,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                         fresh <- atomicModifyIORef' manualWinsRef $ \s ->
                             (S.insert w' s, not (S.member w' s))
                         when fresh $ ccSetWindowManual cc w'
-                        ccResizeWindow cc sizeWho shared w' c r
+                        ccResizeWindow cc w' c r
                 -- The plain client size stays container-sized at the global
                 -- font: a ceiling for windows no leaf currently clamps.
                 applySize :: Int -> Int -> IO ()
@@ -1741,7 +1714,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- session/window (several leksah windows can share one session).
             readIORef ccRegIdRef >>= unregisterTerminalCC sessionId
             -- Drop this client's teardown (and kill its now-idle drain thread).
-            readIORef ccStopIdRef >>= unregisterCCStop stopKey
+            readIORef ccStopIdRef >>= unregisterCCStop lwId
             readIORef splitsRegIdRef >>= unregisterTerminalSplits sessionId
             readIORef focusRegIdsRef >>= mapM_ (uncurry unregisterTerminalFocus)
             tunnels <- atomicModifyIORef' tunnelsRef $ \m -> (M.empty, M.keys m)

@@ -320,19 +320,12 @@
     `_wwRemote`), never the Mac's window 0. It is left out of the session
     file and dropped when its connection goes. The native app's warp server
     uses `jsaddleOrWatched` so that it notices.
-- **A terminal tab can be in several OS windows at once** (a phone and the
-  Mac). Bringing a `LeksahWinKey` that another window already shows adds it
-  to this window (`shareTabTo`) instead of moving it. Each window runs its
-  own tmux control client, keyed `lw@wN` in `TerminalInput`'s stop registry,
-  so one window's clients are never reaped by another's. ⌘W offers "Close
-  Here" for a shared tab (`TCUnshare`).
-  - A shared tmux window is sized to the smallest viewer: each client
-    records `@leksah_size_*` = "WxH SESSION CLIENT", and
-    `~/.leksah/fit-window.sh` (`fitWindowScript`) drops entries whose client
-    is gone.
-  - Requests routed to the key window (bring, the keymap bridge) need a
-    page with no native window to claim key itself. Main.hs does this on
-    `pointerdown`/`focus` (`leksahPageTouched`).
+- **A phone is one more OS window.** A terminal tab belongs to one window at
+  a time (`moveTabTo`); an agent card tapped on the phone moves it there.
+  Requests routed to the key window (bring, the keymap bridge) need a page
+  with no native window to claim key itself: Main.hs does this on
+  `pointerdown`/`focus` (`leksahPageTouched`). On phones, `LeksahKeyBar`
+  (`terminalKeyBarJs`) adds on-screen terminal keys.
 - **Do NOT set the WKWebView `uiDelegate`** — jsaddle-wkwebview uses it for its
   synchronous JS↔Haskell bridge. Overriding it silently breaks jsaddle, so the
   DOM/CSS never build (toolbar renders vertical, app unusable).

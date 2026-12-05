@@ -111,21 +111,17 @@ computer.
   then uses its narrow layout at any width, one pane at a time with the pane
   flipper and the ☰ menu, in landscape too.
 
-## Sharing a terminal with the Mac
+## The phone is one more leksah window
 
-Tap an agent's card, or any terminal, that is already open on the Mac. The
-phone joins the same tmux window; it doesn't start a new one. Both screens
-show the same terminal, and typing on either goes to it.
+The phone gets its own leksah window, like a second window on the Mac. Tap
+an agent's card, or pick a terminal in the flipper, and that terminal moves
+to the phone; pick it on the Mac and it moves back. A terminal is on one
+screen at a time, sized for that screen. When the phone disconnects, its
+terminals go back to a window on the Mac.
 
-- **Size:** while the phone shows the terminal, the terminal is sized for
-  the phone on both screens, so nothing is cut off on either. The Mac's
-  window shows it smaller until the phone leaves.
-- **Leaving:** on the phone, ⌘W (or the ☰ menu's Close) offers **Close Here
-  (it stays on the other screen)**. The Mac's terminal gets its full size
-  back. Closing the app has the same effect, and so does losing the
-  network, once leksah sees the connection has gone.
-- **A single tap is enough:** agent cards and the pane flipper respond to a
-  tap. There is no double tap.
+While a terminal is on screen, a key bar at the bottom has the keys a phone
+keyboard lacks: show/hide the keyboard, Esc, Tab, a sticky Ctrl (it applies
+to the next key), arrows that repeat while held, and Enter.
 
 On first launch, iOS asks for permission to find devices on the local
 network. Allow it, or the app cannot reach the Mac.
