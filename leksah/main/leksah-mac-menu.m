@@ -2461,8 +2461,19 @@ static BOOL leksah_configure_window(NSWindow *win, int wid) {
     // was saved — so the window had to be maximized again after every
     // restart.  Put the saved rectangle back ourselves (now, and once more
     // after the system has had a moment to apply its tiling).
-    NSString *savedStr = [[NSUserDefaults standardUserDefaults]
-                             stringForKey:[@"NSWindow Frame " stringByAppendingString:autosave]];
+    NSString *frameKey = [@"NSWindow Frame " stringByAppendingString:autosave];
+    NSString *savedStr = [[NSUserDefaults standardUserDefaults] stringForKey:frameKey];
+    // Drop the tilingState (the JSON after the numbers) before restoring:
+    // given it, the system re-tiles the window a moment after it is placed,
+    // so it flashed up as a quarter-screen tile before being put back.
+    // Without it the saved rectangle is simply restored.  (Tiling the
+    // window again saves a new one, dropped again at the next launch.)
+    NSRange brace = (savedStr != nil) ? [savedStr rangeOfString:@"{"] : NSMakeRange(NSNotFound, 0);
+    if (brace.location != NSNotFound) {
+        savedStr = [[savedStr substringToIndex:brace.location]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        [[NSUserDefaults standardUserDefaults] setObject:savedStr forKey:frameKey];
+    }
     NSRect savedRect = NSZeroRect;
     if (savedStr != nil) {
         NSArray *parts = [savedStr componentsSeparatedByString:@" "];
