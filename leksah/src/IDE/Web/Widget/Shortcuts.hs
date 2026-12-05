@@ -28,7 +28,6 @@ module IDE.Web.Widget.Shortcuts
   , shortcutsPlainText
   ) where
 
-import Control.Monad.IO.Class (liftIO)
 import Data.Char (isDigit)
 import Data.List (nub)
 import Data.Maybe (fromMaybe)
@@ -37,7 +36,7 @@ import qualified Data.Text as T
 
 import Clay ((?), (-:), Css)
 
-import Reflex (Event, holdDyn, never, newTriggerEvent)
+import Reflex (Event, never)
 import Reflex.Dom.Core (dyn, elClass, text)
 
 import IDE.Web.Chord (toGlyphs)
@@ -45,8 +44,8 @@ import IDE.Web.Ctx (Ctx)
 import IDE.Web.Command (commandImageAndTip)
 import IDE.Web.Events (ShortcutsEvents)
 import IDE.Web.Keybindings
-       (Binding(..), CommandSpec(..), Keymap, When(..),
-        registerKeymapListener)
+       (Binding(..), CommandSpec(..), Keymap, When(..))
+import IDE.Web.Widget.KeymapDyn (keymapDyn)
 import IDE.Web.MenuModel (MenuItem(..), prettyKeySpec, renderedMenus)
 import IDE.Web.Frame (MonadWidget)
 
@@ -167,10 +166,7 @@ shortcutsWidget
   => Ctx t
   -> m (Event t ShortcutsEvents)
 shortcutsWidget _ctx = do
-  (kmE, fireKm) <- newTriggerEvent
-  -- Fires immediately with the current table, then on every reload.
-  liftIO (registerKeymapListener fireKm)
-  kmD <- holdDyn [] kmE
+  kmD <- keymapDyn
   _ <- dyn (renderSheet <$> kmD)
   return never
   where

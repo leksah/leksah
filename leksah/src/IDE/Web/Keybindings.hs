@@ -37,6 +37,7 @@ module IDE.Web.Keybindings
   , loadKeybindings
   , currentKeymap
   , registerKeymapListener
+  , subscribeKeymap
   , bindingFor
   ) where
 
@@ -247,9 +248,11 @@ bindingFor km cid =
 keymapRef :: IORef Keymap
 keymapRef = unsafePerformIO (newIORef [])
 
+-- | The listeners, by subscription number (the next number is the first
+-- field), so a window's can be removed when it closes ('subscribeKeymap').
 {-# NOINLINE listenersRef #-}
-listenersRef :: IORef [Keymap -> IO ()]
-listenersRef = unsafePerformIO (newIORef [])
+listenersRef :: IORef (Int, [(Int, Keymap -> IO ())])
+listenersRef = unsafePerformIO (newIORef (0, []))
 
 -- | Read the file, resolve against @registry@, store the result and notify
 -- every listener.  Returns the warnings (file error first, if any) for the
@@ -261,8 +264,8 @@ loadKeybindings registry = do
         allWarns = maybe [] (\e -> ["Error reading keybindings: " <> e]) mbErr
                    <> warns
     writeIORef keymapRef km
-    listeners <- readIORef listenersRef
-    forM_ listeners ($ km)
+    (_, listeners) <- readIORef listenersRef
+    forM_ listeners (($ km) . snd)
     return (km, allWarns)
 
 currentKeymap :: IO Keymap
@@ -272,5 +275,15 @@ currentKeymap = readIORef keymapRef
 -- late registrants start in sync.
 registerKeymapListener :: (Keymap -> IO ()) -> IO ()
 registerKeymapListener f = do
-    atomicModifyIORef' listenersRef (\ls -> (ls <> [f], ()))
+    _ <- subscribeKeymap f
     readIORef keymapRef >>= f
+
+-- | Subscribe to keymap CHANGES: returns the current table (for a widget to
+-- build with at once — a trigger event fired with it would land a frame
+-- later, and everything built from the table would be built twice: first
+-- from an empty one) and the unsubscribe, for its window's scope to run.
+subscribeKeymap :: (Keymap -> IO ()) -> IO (Keymap, IO ())
+subscribeKeymap f = do
+    n <- atomicModifyIORef' listenersRef (\(next, ls) -> ((next + 1, ls <> [(next, f)]), next))
+    km <- readIORef keymapRef
+    return (km, atomicModifyIORef' listenersRef (\(next, ls) -> ((next, filter ((/= n) . fst) ls), ())))

@@ -28,9 +28,8 @@ import qualified GHCJS.DOM.Event as Event (getTargetUnchecked)
 import GHCJS.DOM.EventM (event, onAsync)
 import GHCJS.DOM.GlobalEventHandlers (mouseDown)
 
-import Control.Monad.IO.Class (liftIO)
 import Reflex
-       (ffor, foldDyn, holdDyn, leftmost, never, newTriggerEvent,
+       (ffor, foldDyn, leftmost, never,
         switchHold, Event)
 import Reflex.Dom.Core
        (text, el, el', elAttr', dyn, wrapDomEventMaybe, _element_raw, (=:), domEvent, EventName(..))
@@ -39,7 +38,7 @@ import IDE.Web.Theme
        (selectionColor, barTopColor, barBottomColor,
         menuTopColor, menuBottomColor, dropShadowColor)
 import IDE.Web.Events (MenubarEvents(..))
-import IDE.Web.Keybindings (registerKeymapListener)
+import IDE.Web.Widget.KeymapDyn (keymapDyn)
 import IDE.Web.MenuModel (MenuItem, renderedMenus)
 import IDE.Web.Widget.Menu (menuItems)
 import IDE.Web.Frame (MonadWidget)
@@ -112,10 +111,7 @@ menubarWidget
   :: MonadWidget t m
   => m (Event t MenubarEvents)
 menubarWidget = do
-  (kmE, fireKm) <- newTriggerEvent
-  -- Fires immediately with the current table, then on every reload.
-  liftIO (registerKeymapListener fireKm)
-  kmD <- holdDyn [] kmE
+  kmD <- keymapDyn
   switchHold never =<< dyn (menubarFor . renderedMenus <$> kmD)
 
 menubarFor

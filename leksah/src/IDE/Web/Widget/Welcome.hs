@@ -22,7 +22,7 @@
 -- keeps the pane free of reflex plumbing: it reports nothing outward
 -- ('WelcomeEvents' is @()@) and needs no wiring beyond its tab dispatch.
 --
--- The chords are read from the LIVE keymap ('registerKeymapListener'), like
+-- The chords are read from the LIVE keymap ('keymapDyn'), like
 -- the Shortcuts sheet, so a user's @keybindings.json@ shows here exactly as
 -- it binds and the text can't drift from reality.  Ids that no longer exist
 -- simply render no key cap.
@@ -49,8 +49,8 @@ import Clay ((?), (-:), Css)
 import Language.Javascript.JSaddle (eval, liftJSM)
 
 import Reflex
-       (Dynamic, Event, ffor, getPostBuild, holdDyn, holdUniqDyn,
-        leftmost, never, newTriggerEvent, zipDyn)
+       (Dynamic, Event, ffor, getPostBuild, holdUniqDyn,
+        leftmost, never, zipDyn)
 import Reflex.Dom.Core
        (EventName(..), _element_raw, blank, divClass, dyn_, elAttr, elAttr',
         elClass, elClass', domEvent, text, (=:))
@@ -61,7 +61,8 @@ import IDE.Web.Events (WelcomeEvents)
 import IDE.Web.Frame (MonadWidget, performEvent_)
 import IDE.Web.Dom (focusElement)
 import IDE.Web.Keybindings
-       (Binding(..), CommandSpec(..), Keymap, registerKeymapListener)
+       (Binding(..), CommandSpec(..), Keymap)
+import IDE.Web.Widget.KeymapDyn (keymapDyn)
 import IDE.Web.NewWindowRequest (requestNewWindow)
 import IDE.Web.OpenFileRequest (deliverOpenedFile)
 import IDE.Web.OpenPanel
@@ -205,10 +206,7 @@ welcomeWidget
 welcomeWidget _ctx selectedE recentD = do
   -- Read once: the recent-file rows show @~/…@ rather than the full home path.
   home <- liftIO getHomeDirectory
-  (kmE, fireKm) <- newTriggerEvent
-  -- Fires immediately with the current table, then on every reload.
-  liftIO (registerKeymapListener fireKm)
-  kmD     <- holdDyn [] kmE
+  kmD     <- keymapDyn
   recentU <- holdUniqDyn recentD
   -- The root is FOCUSABLE, and takes focus when the tab is selected.  Nothing
   -- in here wants the keyboard, but a pane that can't hold focus can't be the
