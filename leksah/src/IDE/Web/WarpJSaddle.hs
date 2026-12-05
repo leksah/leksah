@@ -70,7 +70,7 @@ import System.IO.Unsafe (unsafePerformIO)
 
 import Language.Javascript.JSaddle (askJSM)
 import Language.Javascript.JSaddle.Run (runJavaScript)
-import Language.Javascript.JSaddle.Types (Batch, JSM, JSContextRef(..))
+import Language.Javascript.JSaddle.Types (Batch, JSM, JSContextRef(..), Results)
 
 import IDE.Web.WindowScope (ConnectionGone(..), connectionClosed)
 
@@ -188,6 +188,7 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                                 let next = encode nextBatch
                                 M.lookup syncKey <$> readIORef pageStats >>= mapM_ (\st -> do
                                     countIn (psSync st) (LBS.length next)
+                                    noteSyncCall st result
                                     noteWaits st nextBatch)
                                 sendResponse $ W.responseLBS H.status200 [("Content-Type", "application/json")] next
             (method, _) -> catch404 otherApp req sendResponse
@@ -271,6 +272,8 @@ data PageStats = PageStats
     , psReplies :: IORef (Int, Int64)   -- ^ results, bytes
     , psSync    :: IORef (Int, Int64)   -- ^ blocking sync requests (XHR), reply bytes
     , psWaits   :: IORef (M.Map T.Text Int)  -- ^ batches that wait for an answer, by site
+    , psSyncCbs :: IORef (M.Map Int T.Text)  -- ^ each sync callback made, and where
+    , psSyncBy  :: IORef (M.Map T.Text Int)  -- ^ blocking sync requests, by their callback's site
     }
 
 -- | The stats of each page still connected, by jsaddle context, so the
@@ -281,21 +284,36 @@ pageStats = unsafePerformIO (newIORef M.empty)
 
 newPageStats :: IO PageStats
 newPageStats = PageStats <$> (getCurrentTime >>= newIORef) <*> newIORef (0, 0) <*> newIORef (0, 0)
-                         <*> newIORef (0, 0) <*> newIORef M.empty
+                         <*> newIORef (0, 0) <*> newIORef M.empty <*> newIORef M.empty
+                         <*> newIORef M.empty
 
 -- | If this batch asks the page a question, count it under its call site.
+--
+-- Also records each SYNC callback the batch makes, with the names around it
+-- (the event it is added for usually follows it): a page calling one is a
+-- blocking request, counted by that site ('noteSyncCall').
 noteWaits :: PageStats -> Batch -> IO ()
 noteWaits st b = case A.toJSON b of
-    A.Array top | (A.Array cmds : _) <- toList top ->
-        let (before, asks) = break isAsk (toList cmds)
-        in case asks of
+    A.Array top | (A.Array cmds : _) <- toList top -> do
+        let cmdl = toList cmds
+            (before, asks) = break isAsk cmdl
+        case asks of
             [] -> return ()
             (q : _) ->
                 let site = T.intercalate " > " (reverse (take 3 (reverse (concatMap names before))))
                            <> " ? " <> askTag q
                 in atomicModifyIORef' (psWaits st) (\m -> (M.insertWith (+) site 1 m, ()))
+        let made = [ (n, T.intercalate " > " (reverse (take 3 (reverse (concatMap names pre))))
+                         <> " [cb] " <> T.intercalate " > " (take 3 (concatMap names post)))
+                   | (i, c) <- zip [0 :: Int ..] cmdl, Just n <- [syncCb c]
+                   , let (pre, rest) = splitAt i cmdl, let post = drop 1 rest ]
+        mapM_ (\(n, site) -> atomicModifyIORef' (psSyncCbs st) (\m -> (M.insert n site m, ()))) made
     _ -> return ()
   where
+    syncCb (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
+                        , Just (A.String "NewSyncCallback") <- KM.lookup "tag" d
+                        , Just (A.Number n) <- KM.lookup "contents" d = Just (round n :: Int)
+    syncCb _ = Nothing
     isAsk (A.Object o) = KM.member "Right" o
     isAsk _ = False
     askTag (A.Object o) | Just (A.Object d) <- KM.lookup "Right" o
@@ -314,6 +332,20 @@ noteWaits st b = case A.toJSON b of
     short n t = let t' = T.map (\ch -> if ch == '\n' then ' ' else ch) (T.strip t)
                 in if T.length t' > n then T.take n t' <> "…" else t'
 
+-- | A blocking sync request: count it under the site of the callback the
+-- page called (or its kind, if it is not a callback).
+noteSyncCall :: PageStats -> Results -> IO ()
+noteSyncCall st r = do
+    site <- case A.toJSON r of
+        A.Object o | Just (A.String "Callback") <- KM.lookup "tag" o
+                   , Just (A.Array c) <- KM.lookup "contents" o
+                   , (_ : _ : A.Number n : _) <- toList c ->
+            maybe ("callback " <> T.pack (show (round n :: Int)) <> " (made before this page's stats)") id
+              . M.lookup (round n) <$> readIORef (psSyncCbs st)
+        A.Object o | Just (A.String t) <- KM.lookup "tag" o -> return ("not a callback: " <> t)
+        _ -> return "?"
+    atomicModifyIORef' (psSyncBy st) (\m -> (M.insertWith (+) site 1 m, ()))
+
 countIn :: IORef (Int, Int64) -> Int64 -> IO ()
 countIn r n = atomicModifyIORef' r (\(c, b) -> ((c + 1, b + n), ()))
 
@@ -329,7 +361,8 @@ notePageBuilt = do
                   logPageStats "built" st
                   getCurrentTime >>= writeIORef (psStart st)
                   mapM_ (\r -> writeIORef r (0, 0)) [psSent st, psReplies st, psSync st]
-                  writeIORef (psWaits st) M.empty)
+                  writeIORef (psWaits st) M.empty
+                  writeIORef (psSyncBy st) M.empty)
               mst
 
 logPageStats :: String -> PageStats -> IO ()
@@ -347,4 +380,7 @@ logPageStats what st = do
         <> show yc <> " blocking sync requests (" <> show (yb `div` 1024) <> " KB)"
     mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   waited " <> show n <> "x at " <> T.unpack site)
         (take 25 (sortOn (Down . snd) (M.toList waits)))
+    syncBy <- readIORef (psSyncBy st)
+    mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   sync " <> show n <> "x from " <> T.unpack site)
+        (take 25 (sortOn (Down . snd) (M.toList syncBy)))
 #endif
