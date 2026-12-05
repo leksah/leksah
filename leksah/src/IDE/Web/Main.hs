@@ -1523,29 +1523,39 @@ mintRemoteWindow app = do
 -- connection's 'remoteWindowGone' (often noticed AFTER the new one claims
 -- the window) then leaves the window alone.
 --
--- Never another page's window.  The id is only taken back from a page told
--- it in THIS run ('remoteRunId': ids start again from 1 after a restart, so
--- a phone remembering window 2 would otherwise claim a window just given to
--- another phone), and a window still connected only by the page that last
--- claimed it (@page@, the page's own id: a second tab on the same phone
--- shares its localStorage).  A window whose connection has gone is anyone's
--- who remembers it — a phone whose app was relaunched is a new page.
+-- Never another client's window.  The id is only taken back from a page
+-- told it in THIS run ('remoteRunId': ids start again from 1 after a
+-- restart, so a phone remembering window 2 would otherwise claim a window
+-- just given to another phone), and a window still connected only by the
+-- client that last claimed it (@client@: the phone app's install, or a
+-- browser tab — see the page's 'leksahClientId').  A window whose
+-- connection has gone is anyone's who remembers it.  Claims are made one
+-- at a time ('remoteClaimLock'): two pages arriving together would
+-- otherwise both find a window free and both take it.
+--
+-- (A browser tab DUPLICATED from another copies its sessionStorage, and so
+-- is the same client to us: it can share its original's window.  A page
+-- has no reliable way to tell a duplicate from a reload.)
 claimRemoteWindow :: App -> Maybe WindowId -> Text -> IO (WindowId, Int)
-claimRemoteWindow app prev page = do
+claimRemoteWindow app prev client = withMVar remoteClaimLock $ \_ -> do
   ui <- readCell (appUi app)
   owners <- readIORef remotePagesRef
   wid <- case prev of
     Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww
-           , _wwOffline ww || M.lookup w owners == Just page -> do
+           , _wwOffline ww || M.lookup w owners == Just client -> do
       modifyCell (appUi app) (webWindows %~ M.adjust (\x -> x { _wwOffline = False }) w)
       return w
     _ -> mintRemoteWindow app
-  atomicModifyIORef' remotePagesRef (\m -> (M.insert wid page m, ()))
+  atomicModifyIORef' remotePagesRef (\m -> (M.insert wid client m, ()))
   gen <- atomicModifyIORef' remoteGensRef $ \m ->
     let g = maybe 0 (+ 1) (M.lookup wid m) in (M.insert wid g m, g)
   return (wid, gen)
 
--- | The page that last claimed each remote window ('claimRemoteWindow').
+{-# NOINLINE remoteClaimLock #-}
+remoteClaimLock :: MVar ()
+remoteClaimLock = unsafePerformIO (newMVar ())
+
+-- | The client that last claimed each remote window ('claimRemoteWindow').
 {-# NOINLINE remotePagesRef #-}
 remotePagesRef :: IORef (Map WindowId Text)
 remotePagesRef = unsafePerformIO (newIORef M.empty)
@@ -1988,14 +1998,21 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- back from another app, from sleep, after a restart of its page: see
   -- 'claimRemoteWindow'), and did it load the editor and terminal bundles
   -- itself ('remoteIndexHtml')?
-  -- The page's own id lives in sessionStorage: one per tab, kept across a
-  -- reload of it.
+  -- Which client this is ('leksahClientId'), and the window it had.  The
+  -- phone apps (one WebView each) keep their id in localStorage, so an app
+  -- relaunched — even before leksah notices its old connection has gone —
+  -- is the same client and gets its window back; a browser keeps one per
+  -- tab, in sessionStorage (kept across a reload).  The window id is kept
+  -- per client, so one tab can't overwrite another's.
   pageInfo <- T.splitOn "|" <$> (valToText =<< eval
     ("location.protocol + '|' + (window.leksahBundlesPreloaded ? '1' : '') + '|'"
-      <> " + (location.protocol === 'https:' ? (localStorage.getItem('leksahRemoteWindow') || '') + '|'"
-      <> "   + (sessionStorage.getItem('leksahPageId') || (function(){"
-      <> "        var id = Date.now().toString(36) + Math.random().toString(36).slice(2);"
-      <> "        sessionStorage.setItem('leksahPageId', id); return id; })()) : '')" :: Text))
+      <> " + (location.protocol !== 'https:' ? '' : (function(){"
+      <> "      var st = /\\bLeksahRemote\\//.test(navigator.userAgent) ? localStorage : sessionStorage;"
+      <> "      var id = st.getItem('leksahClientId');"
+      <> "      if (!id) { id = Date.now().toString(36) + Math.random().toString(36).slice(2);"
+      <> "                 st.setItem('leksahClientId', id); }"
+      <> "      window.leksahClientId = id;"
+      <> "      return (localStorage.getItem('leksahRemoteWindow:' + id) || '') + '|' + id; })())" :: Text))
   let remote = take 1 pageInfo == ["https:"]
       bundlesPreloaded = take 1 (drop 1 pageInfo) == ["1"]
 #endif
@@ -2005,9 +2022,9 @@ jsMain showMenubar macTitlebar mbWid app = do
         case T.splitOn ":" <$> listToMaybe (drop 2 pageInfo) of
           Just [run, n] | run == remoteRunId -> WindowId <$> readMaybe (T.unpack n)
           _ -> Nothing
-      pageId = fromMaybe "" (listToMaybe (drop 3 pageInfo))
+      clientId = fromMaybe "" (listToMaybe (drop 3 pageInfo))
   (wid, remoteGen) <- liftIO $ if remote
-    then claimRemoteWindow app prevRemote pageId
+    then claimRemoteWindow app prevRemote clientId
     else (\w -> (w, 0)) <$> maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
   -- This window's lifetime ("IDE.Web.WindowScope"): the native close path
   -- closes it ('closeWindowNetwork'), which unsubscribes the network from the
@@ -2026,8 +2043,21 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- A phone's window outlives its connection for a while
   -- ('remoteWindowGone'), so it can come back to it.
   when remote . liftIO . onScopeClose scope $ remoteWindowGone app wid remoteGen
-  when remote . void . eval $ "localStorage.setItem('leksahRemoteWindow', '"
-    <> remoteRunId <> ":" <> T.pack (show (case wid of WindowId n -> n)) <> "')"
+  -- Remember it, under this client; and forget what other runs left (and
+  -- the shared slot of earlier versions), or a browser's tabs would pile up
+  -- entries for good.
+  when remote . void . eval $ T.unlines
+    [ "(function(run, w){"
+    , "  try {"
+    , "    for (var i = localStorage.length - 1; i >= 0; i--) {"
+    , "      var k = localStorage.key(i);"
+    , "      if (k === 'leksahRemoteWindow' || (k && k.indexOf('leksahRemoteWindow:') === 0"
+    , "          && (localStorage.getItem(k) || '').indexOf(run + ':') !== 0))"
+    , "        localStorage.removeItem(k);"
+    , "    }"
+    , "    localStorage.setItem('leksahRemoteWindow:' + window.leksahClientId, run + ':' + w);"
+    , "  } catch (e) {}"
+    , "})('" <> remoteRunId <> "', '" <> T.pack (show (case wid of WindowId n -> n)) <> "')" ]
   -- A phone served by the Mac app has neither the Mac's native menu bar nor
   -- its title bar: it gets the web menu (☰), and no room is left for the
   -- traffic-light buttons.

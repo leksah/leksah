@@ -69,6 +69,8 @@ class MainActivity : Activity() {
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private val prefs by lazy { getSharedPreferences("leksah", Context.MODE_PRIVATE) }
+    // The page now loading failed the pin check (onPageCommitVisible).
+    private var pageRejected = false
     private val main = Handler(Looper.getMainLooper())
     private var away = false
     private var startPoll: Runnable? = null
@@ -343,7 +345,9 @@ class MainActivity : Activity() {
             return false
         }
 
-        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {}
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            if (url.startsWith("https:")) pageRejected = false
+        }
 
         override fun onPageCommitVisible(view: WebView, url: String) {
             if (!url.startsWith("https:")) return
@@ -351,6 +355,7 @@ class MainActivity : Activity() {
             // whether the system (or onReceivedSslError) let it through.
             val cert = view.certificate
             if (cert == null || !pinned(Uri.parse(url).host, cert)) {
+                pageRejected = true
                 view.stopLoading()
                 view.loadUrl("about:blank")
                 notPaired(Uri.parse(url).host)
@@ -360,7 +365,9 @@ class MainActivity : Activity() {
         }
 
         override fun onPageFinished(view: WebView, url: String) {
-            if (url.startsWith("https:")) waitForIDE()
+            // Not for a page the pin turned away: stopLoading can still
+            // finish it, and the IDE overlay would cover the warning.
+            if (url.startsWith("https:") && !pageRejected) waitForIDE()
         }
 
         // leksah's certificate is self-signed, so the system can't vouch for
@@ -475,7 +482,6 @@ class MainActivity : Activity() {
             </body></html>""".trimIndent(), "text/html", "utf-8", null)
     }
 
-    // SHA-256 of the certificate's DER bytes, lower-case hex.
     // Is this the certificate the pairing URL names (by SHA-256 fingerprint),
     // on the host it names?
     private fun pinned(host: String?, cert: SslCertificate): Boolean {
@@ -491,6 +497,7 @@ class MainActivity : Activity() {
             "to be your computer.")
     }
 
+    // SHA-256 of the certificate's DER bytes, lower-case hex.
     private fun fingerprint(cert: SslCertificate): String? {
         val der = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             cert.x509Certificate?.encoded

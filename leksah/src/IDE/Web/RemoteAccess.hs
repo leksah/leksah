@@ -65,11 +65,12 @@ module IDE.Web.RemoteAccess
   ) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Monad (when)
 import Control.Exception (IOException, SomeException, bracket, catch, finally, try)
 import Crypto.Hash (SHA256(..), hashWith)
 import Crypto.Random (getRandomBytes)
 import qualified Data.Map.Strict as M
-import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
+import Data.Time.Clock (UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import Text.Printf (printf)
 import Data.Bits (shiftR, xor, (.|.))
 import qualified Data.ByteString as B
@@ -83,7 +84,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Network.HTTP.Types as H
 import Network.Socket
-       (Family(..), SockAddr(..), SocketType(..), bind, close, defaultProtocol,
+       (Family(..), SockAddr(..), SocketOption(..), SocketType(..), bind, close, defaultProtocol,
+        setSocketOption,
         hostAddressToTuple, hostAddress6ToTuple, socket)
 import qualified Network.Wai as W
 import Network.Wai.Handler.Warp
@@ -112,21 +114,32 @@ serveLeksah p app = do
 -- serves its own UI on a port of its own while its predecessor still holds
 -- @'remotePort' p@: wait for the port to come free (the predecessor retires
 -- once this instance's UI is up), then listen.  Phones reconnect to it.
--- Gives up after 5 minutes, saying so.
+--
+-- Waits as long as it takes, while remote access stays on.  The check binds
+-- the way Warp does (SO_REUSEADDR), so the predecessor's closed phone
+-- connections lingering in TIME_WAIT don't hold it up; and a listener that
+-- stops within seconds of starting (its bind lost to someone else after
+-- all) goes back to waiting rather than leaving this run without one.
 serveRemoteWhenFree :: Int -> W.Application -> IO ()
-serveRemoteWhenFree p app = readRemoteToken >>= mapM_ (const (go (0 :: Int)))
+serveRemoteWhenFree p app = go False
   where
-    go n = do
+    go said = readRemoteToken >>= mapM_ (const (do
       free <- portFree
-      if free then serveRemote p app
-      else if n >= 600
-        then IO.hPutStrLn IO.stderr $ "LEK remote access: port " <> show (remotePort p)
-               <> " still in use after 5 minutes; no HTTPS listener this run"
-        else threadDelay 500000 >> go (n + 1)
-    -- Bindable now (all interfaces, as 'serveRemote' binds it)?
+      if not free
+        then do
+          when (not said) . say $ "LEK remote access: waiting for port "
+            <> show (remotePort p) <> " (the instance handing over still has it)"
+          threadDelay 500000 >> go True
+        else do
+          t0 <- getCurrentTime
+          serveRemote p app
+          t1 <- getCurrentTime
+          when (diffUTCTime t1 t0 < 5) (threadDelay 2000000 >> go True)))
     portFree = either (\(_ :: IOException) -> False) (const True) <$> try
-      (bracket (socket AF_INET Stream defaultProtocol) close $ \s ->
+      (bracket (socket AF_INET Stream defaultProtocol) close $ \s -> do
+         setSocketOption s ReuseAddr 1
          bind s (SockAddrInet (fromIntegral (remotePort p)) 0))
+    say = IO.hPutStrLn IO.stderr
 
 -- | The HTTPS listener for other machines.
 --
