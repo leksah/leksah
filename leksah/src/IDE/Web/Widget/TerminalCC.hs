@@ -628,6 +628,15 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                             got <- ccCommand cc ("display-message -p -t " <> w'
                                      <> " '#{window_width}x#{window_height} #{window-size} by #{client_name}'")
                             clampLog ("tmux 1s after " <> show (c, r) <> ": " <> show got)
+                            let want = T.pack (show c) <> "x" <> T.pack (show r)
+                            case got of
+                              Right (l : _) | not (want `T.isPrefixOf` l) -> do
+                                rr <- ccCommand cc ("resize-window -t " <> w' <> " -x " <> T.pack (show c)
+                                                    <> " -y " <> T.pack (show r))
+                                got2 <- ccCommand cc ("display-message -p -t " <> w'
+                                          <> " '#{window_width}x#{window_height}'")
+                                clampLog ("plain resize-window: " <> show rr <> " -> " <> show got2)
+                              _ -> return ()
                 -- The plain client size stays container-sized at the global
                 -- font: a ceiling for windows no leaf currently clamps.
                 applySize :: Int -> Int -> IO ()
