@@ -112,7 +112,17 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                         waitTillClosed conn
                         stillBuilding <- readIORef building
                         if stillBuilding then throwTo me ConnectionGone else return ()
-                        tryReadMVar ctxVar >>= mapM_ (\ctx -> atomicModifyIORef' pageStats (\m -> (M.delete (T.pack (show ctx)) m, ())))
+                        -- Forget the connection everywhere it was keyed.  The
+                        -- handlers close over its jsaddle context, and so over
+                        -- every callback the window gave the page and all they
+                        -- hold (its whole network, the project file list
+                        -- among it): kept, each closed connection kept its
+                        -- window alive, ~50 MB a time.
+                        tryReadMVar ctxVar >>= mapM_ (\ctx -> do
+                            let k = T.pack (show ctx)
+                            atomicModifyIORef' pageStats (\m -> (M.delete k m, ()))
+                            atomicModifyIORef' syncHandlers (\m -> (M.delete k m, ()))
+                            atomicModifyIORef' asyncHandlers (\m -> (M.delete k m, ())))
                         tryReadMVar ctxVar >>= mapM_ connectionClosed
                         void (tryPutMVar closed ())
                     start `catch` \ConnectionGone -> return ()
