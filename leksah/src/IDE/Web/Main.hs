@@ -4738,6 +4738,13 @@ terminalLinksJs = T.unlines
   , "  window.addEventListener('keydown', function(e){ if (e.key==='Control'||e.key==='Meta') ctrlHeld=true; }, true);"
   , "  window.addEventListener('keyup',   function(e){ if (e.key==='Control'||e.key==='Meta') ctrlHeld=false; }, true);"
   , "  window.addEventListener('blur',    function(){ ctrlHeld=false; }, true);"
+  -- ⌘-Tab (and the app switcher after a ⌘` flip) swallows the ⌘ keyup, which
+  -- left every word a link until the next ⌘ press.  A mouse event carries the
+  -- modifiers' real state, and hovering is what shows the links, so re-read
+  -- them on every move.
+  , "  function syncMods(e){ ctrlHeld = !!(e.ctrlKey || e.metaKey); }"
+  , "  window.addEventListener('mousemove', syncMods, true);"
+  , "  window.addEventListener('mousedown', syncMods, true);"
   -- Hover tooltip for file links: a floating box that first shows the link
   -- text, then is filled in asynchronously by the LSP round-trip (see
   -- 'onHoverFile' below and IDE.LSP.requestTerminalHover).  shownRid tracks the
