@@ -22,8 +22,6 @@ import qualified Data.Set as S (member, fromList)
 import Data.Text (Text)
 import qualified Data.Text as T (pack)
 import Data.Tuple (swap)
-import Control.Monad.IO.Class (liftIO)
-import qualified System.IO as IO
 
 import Clay
        (nowrap, whiteSpace, marginTop, scroll, overflow,
@@ -290,7 +288,6 @@ tabsWidget lazyBars initialTabs initialVisibleTabs wide0OrderD openTabE closeTab
         -- The editor/terminal row (where opening a file or terminal puts it) is
         -- the only one that reorders by flipper/MRU order and gets the end spacer.
         isEditorArea = gridArea == "wide0"
-    liftIO . IO.hPutStrLn IO.stderr $ "LEK tabs: button row built for " <> show gridArea
     divClass ("tab-buttons area-" <> gridArea) $ do
       r <- listViewWithKey tabs $ \k v -> do
         let isVisibleD = (== k) <$> visibleTab
@@ -325,7 +322,6 @@ tabsWidget lazyBars initialTabs initialVisibleTabs wide0OrderD openTabE closeTab
                   (fmapMaybe id (leftmost [ updated activeAreaD
                                           , tag (current activeAreaD) shownAreaPb ]))
   tabResultsD <- listWithKey tabsD $ \k v -> do
-    liftIO . IO.hPutStrLn IO.stderr $ "LEK tabs: body slot built for " <> show k
     gridAreaD <- holdUniqDyn $ fst <$> v
     visibleD <- holdUniqDyn $ S.member k <$> allVisibleTabs
     -- Visible for building purposes ('lazyBars': visible AND in the shown area).
