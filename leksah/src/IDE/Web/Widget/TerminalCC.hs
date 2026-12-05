@@ -78,7 +78,7 @@ module IDE.Web.Widget.TerminalCC
   ( terminalCCWidget
   ) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (modifyMVar_, newMVar, withMVar)
 import Control.Exception (AsyncException(ThreadKilled), throwIO)
 import Control.Lens ((^.))
@@ -594,7 +594,10 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                   ui <- readCell (appUi (cApp ctx))
                   let shownIn = [ w | (w, ww) <- M.toList (ui ^. webWindows)
                                     , LeksahWinKey lwId `elem` _wwWide0 ww ]
-                  let clampLog msg = hPutStrLn stderr $ "LEK [" <> show (cWindowId ctx) <> "] clamp "
+                  let clampLog msg = do
+                        t <- getCurrentTime
+                        hPutStrLn stderr $ "LEK " <> takeWhile (/= ' ') (drop 11 (show t))
+                          <> " [" <> show (cWindowId ctx) <> "] clamp "
                           <> T.unpack lwId <> " " <> show lid <> ": " <> msg
                   if not (null shownIn) && cWindowId ctx `notElem` shownIn
                     then do
@@ -619,6 +622,12 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                             (S.insert w' s, not (S.member w' s))
                         when fresh $ ccSetWindowManual cc w'
                         ccResizeWindow cc w' c r
+                        -- (diagnostic: what tmux has a second later)
+                        void . forkIO $ do
+                            threadDelay 1000000
+                            got <- ccCommand cc ("display-message -p -t " <> w'
+                                     <> " '#{window_width}x#{window_height} #{window-size} by #{client_name}'")
+                            clampLog ("tmux 1s after " <> show (c, r) <> ": " <> show got)
                 -- The plain client size stays container-sized at the global
                 -- font: a ceiling for windows no leaf currently clamps.
                 applySize :: Int -> Int -> IO ()
