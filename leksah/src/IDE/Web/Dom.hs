@@ -12,28 +12,26 @@ module IDE.Web.Dom
   , activeTagName
   , focusElement
   , focusFirst
-  , toggleClassWhere
+  , toggleClassWhereIs
   ) where
 
-import Control.Monad (forM_, void, when)
-import Data.Maybe (fromMaybe)
+import Control.Monad (void)
 import Data.Text (Text)
 
 import GHCJS.DOM (currentDocumentUnchecked, currentWindowUnchecked)
 import GHCJS.DOM.AnimationFrameProvider (requestAnimationFrame)
 import GHCJS.DOM.DocumentOrShadowRoot (getActiveElement)
-import GHCJS.DOM.DOMTokenList (toggle)
-import GHCJS.DOM.Element (getAttribute, getClassList, getTagName)
+import GHCJS.DOM.Element (getTagName)
 import GHCJS.DOM.FrameRequestCallback (newFrameRequestCallback)
 import GHCJS.DOM.HTMLOrSVGOrMathMLElement (focus)
 import GHCJS.DOM.Node (contains)
-import qualified GHCJS.DOM.NodeList as NodeList
-import GHCJS.DOM.ParentNode (querySelector, querySelectorAll)
+import GHCJS.DOM.ParentNode (querySelector)
 import GHCJS.DOM.ResizeObserver (newResizeObserver, observe)
 import GHCJS.DOM.ResizeObserverCallback (newResizeObserverCallbackAsync)
 import GHCJS.DOM.Types
-       (Element(..), HTMLElement(..), IsElement, IsNode, IsParentNode, JSM, Node(..),
-        toElement, uncheckedCastTo)
+       (Element(..), HTMLElement(..), IsElement, IsNode, IsParentNode, JSM,
+        toElement, toParentNode, uncheckedCastTo)
+import Language.Javascript.JSaddle (call, eval, toJSVal)
 
 -- | Run an action on the next animation frame (@requestAnimationFrame@).
 nextFrame :: JSM () -> JSM ()
@@ -73,15 +71,18 @@ focusElement = focus . uncheckedCastTo HTMLElement . toElement
 focusFirst :: IsParentNode p => p -> Text -> JSM ()
 focusFirst p sel = querySelector p sel >>= mapM_ focusElement
 
--- | For each descendant of @p@ matching a CSS selector, add the class when the
--- predicate holds for its @attr@ attribute (absent reads as @\"\"@) and remove
--- it otherwise.
-toggleClassWhere :: IsParentNode p => p -> Text -> Text -> Text -> (Text -> Bool) -> JSM ()
-toggleClassWhere p sel attr cls want = do
-    nodes <- querySelectorAll p sel
-    len <- NodeList.getLength nodes
-    when (len > 0) $ forM_ [0 .. len - 1] $ \i -> do
-        e <- uncheckedCastTo Element <$> NodeList.itemUnchecked nodes i
-        v <- fromMaybe "" <$> getAttribute e attr
-        cl <- getClassList e
-        void $ toggle cl cls (Just (want v))
+-- | For each descendant of @p@ matching a CSS selector, add the class when its
+-- @attr@ attribute is @val@ and remove it otherwise (all of them, for
+-- 'Nothing').
+--
+-- Done by one function call in the page, whose result nobody reads: leksah
+-- doesn't wait for it.  Walking the list from Haskell waited on the page
+-- for its length and then for each element's attribute and toggle — a
+-- round trip each, which over a phone's network held the focus change up.
+toggleClassWhereIs :: IsParentNode p => p -> Text -> Text -> Text -> Maybe Text -> JSM ()
+toggleClassWhereIs p sel attr cls val = do
+    f <- eval ("(function(r,s,a,c,v){ var n = r.querySelectorAll(s);\
+               \ for (var i = 0; i < n.length; i++)\
+               \ n[i].classList.toggle(c, v !== null && n[i].getAttribute(a) === v); })" :: Text)
+    args <- sequence [toJSVal (toParentNode p), toJSVal sel, toJSVal attr, toJSVal cls, toJSVal val]
+    void $ call f f args

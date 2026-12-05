@@ -91,6 +91,7 @@ import Data.IORef
        (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef,
         writeIORef)
 import qualified Data.Map.Strict as M
+import qualified Data.Text.Read as TR
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
@@ -132,7 +133,7 @@ import IDE.Web.WakeOnLan (ensureAwake)
 import IDE.Web.TmuxServer (remoteViewerAttach)
 import IDE.Web.Dom
        (nextFrame, observeResize, holdsFocus, activeTagName, focusElement,
-        focusFirst, toggleClassWhere)
+        focusFirst, toggleClassWhereIs)
 import GHCJS.DOM.Types (Element(..), IsParentNode)
 import IDE.Web.ReplTmux (tmuxSocket)
 import IDE.Web.SplitLayout
@@ -2318,9 +2319,11 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
         -- fire-and-forget, so sending under the MVar holds nothing up.
         inputQ <- liftIO $ newMVar (0 :: Int, M.empty :: M.Map Int Text)
         _ <- jsg ("LeksahMouseScale" :: Text) ^. js2 ("onData" :: Text) term (asyncFunction $ \_ _ args -> case args of
-                (nV : d : _) -> do
-                    n <- round <$> valToNumber nV
-                    s <- valToText d
+                -- "n:data" in one string: one read from the page, not two.
+                (d : _) -> do
+                    (nT, rest) <- T.breakOn ":" <$> valToText d
+                    let n = maybe (-1) fst (either (const Nothing) Just (TR.decimal nT))
+                        s = T.drop 1 rest
                     -- Latency trace (µs-stamped, off unless the focus logger
                     -- is on): pairs with the ECHO record in the %output
                     -- write path, so a \"typing is slow\" episode shows
@@ -2520,7 +2523,7 @@ renderDividers cc (cw, ch) l =
 -- visible either way — they carry every pane's always-on grey ring.
 applyPaneHighlight :: IsParentNode p => p -> Maybe PaneId -> JSM ()
 applyPaneHighlight c mbP =
-    toggleClassWhere c ".terminal-cc-hl" "data-pane" "active" ((== mbP) . Just)
+    toggleClassWhereIs c ".terminal-cc-hl" "data-pane" "active" mbP
 
 -- | Initial state sync (an attach replays nothing): current window + layouts.
 -- Pane content is replayed per-pane by 'requestReplay' when its xterm is created.
