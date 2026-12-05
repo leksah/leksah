@@ -49,9 +49,10 @@ import IDE.Web.Command (Command(..))
 import IDE.Web.Events (KeymapEvents(..))
 import IDE.Web.Keybindings
        (Binding(..), CommandSpec(..), Keymap, When(..),
-        registerKeymapListener)
+        subscribeKeymap)
 import IDE.Web.Frame (MonadWidget)
 import IDE.Web.TerminalInput (getActiveTerminal, getActiveConvertible)
+import IDE.Web.WindowScope (onCurrentScopeClose)
 
 -- | The keydown lookup table for one front end: exact modifier set + trigger
 -- key → the bound command and the gate it is live under.
@@ -88,9 +89,13 @@ keymapWidget browserHosted _top = do
   -- root element to satisfy IsGlobalEventHandlers.
   doc <- currentDocumentUnchecked
   mapRef <- liftIO $ newIORef mempty
-  -- Fires immediately with the current table, then on every reload.
-  liftIO . registerKeymapListener $
-    writeIORef mapRef . keymapLookup browserHosted
+  -- The current table now, then every reload — until this window goes
+  -- (a phone gets a new window each time it comes back, so a listener left
+  -- behind per window piled up).
+  liftIO $ do
+    (km0, unsubscribe) <- subscribeKeymap (writeIORef mapRef . keymapLookup browserHosted)
+    writeIORef mapRef (keymapLookup browserHosted km0)
+    onCurrentScopeClose unsubscribe
   -- The flipper's commit modifier — whichever one stepped it.  Browser-hosted
   -- accepts ⌘\` as well as Ctrl+\`, so it must accept either release.
   let flipMods = if browserHosted then [Control, Command] else [Command]

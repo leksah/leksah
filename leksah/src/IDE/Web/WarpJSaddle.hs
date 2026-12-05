@@ -39,7 +39,7 @@ import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, readMVar, tryPutMVar, tryReadMVar)
 import Control.Concurrent.STM (atomically, newEmptyTMVarIO, putTMVar, takeTMVar, tryTakeTMVar)
 import Control.Exception (AsyncException, SomeException, bracket, catch, fromException, handle, throwIO)
-import Control.Monad (forever, void)
+import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (decode, encode)
 import qualified Data.Aeson as A
@@ -63,7 +63,7 @@ import Network.WebSockets
         receiveDataMessage, sendPing, sendTextData)
 import Control.Concurrent (ThreadId)
 import Data.IORef (IORef)
-import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Int (Int64)
 import qualified System.IO as IO
 import System.IO.Unsafe (unsafePerformIO)
@@ -293,8 +293,34 @@ newPageStats = PageStats <$> (getCurrentTime >>= newIORef) <*> newIORef (0, 0) <
 -- Also records each SYNC callback the batch makes, with the names around it
 -- (the event it is added for usually follows it): a page calling one is a
 -- blocking request, counted by that site ('noteSyncCall').
+--
+-- Only for the first 'detailWindow' after the build (and before it): this
+-- re-encodes every batch, and its maps are keyed by what was sent, so on a
+-- page left connected for hours it cost a second encode per batch and
+-- memory without end.  The maps are capped too ('capInsert'), for a busy
+-- first few minutes.
 noteWaits :: PageStats -> Batch -> IO ()
-noteWaits st b = case A.toJSON b of
+noteWaits st b = do
+  now <- getCurrentTime
+  start <- readIORef (psStart st)
+  when (diffUTCTime now start < detailWindow) $ noteWaitsDetail st b
+
+-- | How long after the build the per-site and per-name detail is kept.
+detailWindow :: NominalDiffTime
+detailWindow = 600
+
+-- | Insert into a stats map of at most 'statKeys' keys: a new key past
+-- that is counted under @other@ instead.
+capInsert :: Ord k => k -> (v -> v -> v) -> k -> v -> M.Map k v -> M.Map k v
+capInsert other f k v m
+  | M.member k m || M.size m < statKeys = M.insertWith f k v m
+  | otherwise                           = M.insertWith f other v m
+
+statKeys :: Int
+statKeys = 300
+
+noteWaitsDetail :: PageStats -> Batch -> IO ()
+noteWaitsDetail st b = case A.toJSON b of
     A.Array top | (A.Array cmds : _) <- toList top -> do
         let cmdl = toList cmds
             (before, asks) = break isAsk cmdl
@@ -303,12 +329,14 @@ noteWaits st b = case A.toJSON b of
             (q : _) ->
                 let site = T.intercalate " > " (reverse (take 3 (reverse (concatMap names before))))
                            <> " ? " <> askTag q
-                in atomicModifyIORef' (psWaits st) (\m -> (M.insertWith (+) site 1 m, ()))
+                in atomicModifyIORef' (psWaits st) (\m -> (capInsert "(other sites)" (+) site 1 m, ()))
         let made = [ (n, T.intercalate " > " (reverse (take 3 (reverse (concatMap names pre))))
                          <> " [cb] " <> T.intercalate " > " (take 3 (concatMap names post)))
                    | (i, c) <- zip [0 :: Int ..] cmdl, Just n <- [syncCb c]
                    , let (pre, rest) = splitAt i cmdl, let post = drop 1 rest ]
-        mapM_ (\(n, site) -> atomicModifyIORef' (psSyncCbs st) (\m -> (M.insert n site m, ()))) made
+        -- (a sync callback past the first few thousand goes unlabelled)
+        mapM_ (\(n, site) -> atomicModifyIORef' (psSyncCbs st) (\m ->
+                 (if M.size m < 4000 then M.insert n site m else m, ()))) made
         -- What the bytes are: each command by the name it carries (a
         -- string, a script, a property), or by its kind.
         let tally = M.fromListWith (\(a, b) (c, d) -> (a + c, b + d))
@@ -316,7 +344,9 @@ noteWaits st b = case A.toJSON b of
               | c <- cmdl
               , let n = LBS.length (A.encode c)
               , key <- ("all " <> cmdTag c) : take 1 (names c) ]
-        atomicModifyIORef' (psBytesBy st) (\m -> (M.unionWith (\(a, b) (c, d) -> (a + c, b + d)) m tally, ()))
+        atomicModifyIORef' (psBytesBy st) (\m ->
+            ( M.foldrWithKey (capInsert "(other names)" (\(a, b') (c, d) -> (a + c, b' + d))) m tally
+            , () ))
     _ -> return ()
   where
     syncCb (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
@@ -358,7 +388,7 @@ noteSyncCall st r = do
               . M.lookup (round n) <$> readIORef (psSyncCbs st)
         A.Object o | Just (A.String t) <- KM.lookup "tag" o -> return ("not a callback: " <> t)
         _ -> return "?"
-    atomicModifyIORef' (psSyncBy st) (\m -> (M.insertWith (+) site 1 m, ()))
+    atomicModifyIORef' (psSyncBy st) (\m -> (capInsert "(other sites)" (+) site 1 m, ()))
 
 countIn :: IORef (Int, Int64) -> Int64 -> IO ()
 countIn r n = atomicModifyIORef' r (\(c, b) -> ((c + 1, b + n), ()))

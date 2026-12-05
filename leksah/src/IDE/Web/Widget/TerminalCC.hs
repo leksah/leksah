@@ -593,18 +593,23 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                   -- the window, a phone's especially; acting on them left
                   -- a terminal moved back to the Mac at the phone's size.
                   -- So it lets go of its clamps without touching tmux.
-                  ui <- readCell (appUi (cApp ctx))
-                  let shownIn = [ w | (w, ww) <- M.toList (ui ^. webWindows)
-                                    , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                  let shownInNow = do
+                        ui <- readCell (appUi (cApp ctx))
+                        return [ w | (w, ww) <- M.toList (ui ^. webWindows)
+                                   , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                      ownsIt sh = null sh || cWindowId ctx `elem` sh
+                  shownIn <- shownInNow
                   let clampLog msg = do
                         t <- getCurrentTime
                         hPutStrLn stderr $ "LEK " <> takeWhile (/= ' ') (drop 11 (show t))
                           <> " [" <> show (cWindowId ctx) <> "] clamp "
                           <> T.unpack lwId <> " " <> show lid <> ": " <> msg
-                  if not (null shownIn) && cWindowId ctx `notElem` shownIn
+                  if not (ownsIt shownIn)
                     then do
                       clampLog ("let go (shown in " <> show shownIn <> ") wanted " <> show mb)
                       atomicModifyIORef' leafClampsRef (\m -> (M.delete lid m, ()))
+                      -- (and its pending check below must not act either)
+                      atomicModifyIORef' lastWantRef (\m -> (M.delete lid m, ()))
                     else do
                     old <- atomicModifyIORef' leafClampsRef $ \m ->
                         ( maybe (M.delete lid m)
@@ -636,11 +641,14 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                         void . forkIO $ do
                             threadDelay 1000000
                             latest <- M.lookup lid <$> readIORef lastWantRef
+                            -- Moved to another window meanwhile (a phone)?
+                            -- Then that window sizes it now.
+                            still <- ownsIt <$> shownInNow
                             got <- ccCommand cc ("display-message -p -t " <> w'
                                      <> " '#{window_width}x#{window_height} #{session_grouped}'")
                             let want = T.pack (show c) <> "x" <> T.pack (show r)
                             case got of
-                              Right (l : _) | latest == Just (c, r)
+                              Right (l : _) | still, latest == Just (c, r)
                                             , [sz, "0"] <- T.words l, sz /= want -> do
                                 rr <- ccCommand cc ("resize-window -t " <> w' <> " -x " <> T.pack (show c)
                                                     <> " -y " <> T.pack (show r))

@@ -170,7 +170,7 @@ import Reflex.Dom.Core
 
 import IDE.Web.Attach (mainWidgetWithCssGuarded)
 import IDE.Web.WindowScope
-       (newWindowScope, registerWindowScope, registerContextWindow, onCurrentScopeClose,
+       (newWindowScope, registerWindowScope, registerContextWindow, onCurrentScopeClose, onScopeClose,
         forkInCurrentScope)
 
 import IDE.App
@@ -1974,6 +1974,23 @@ jsMain showMenubar macTitlebar mbWid app = do
   (wid, remoteGen) <- liftIO $ if remote
     then claimRemoteWindow app prevRemote
     else (\w -> (w, 0)) <$> maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+  -- This window's lifetime ("IDE.Web.WindowScope"): the native close path
+  -- closes it ('closeWindowNetwork'), which unsubscribes the network from the
+  -- shared state and ends its frame loop.  Made as soon as the window is
+  -- claimed, so a phone that goes away while its page is still being set
+  -- up and built (minutes, on a phone) still gives its window up
+  -- ('remoteWindowGone') instead of leaving it in every flipper for good.
+  scope <- liftIO newWindowScope
+  liftIO $ registerWindowScope (case wid of WindowId n -> n) scope
+  -- (and which browser connection it is, for the warp front end: a reload
+  -- retires the window — 'IDE.Web.WindowScope.connectionClosed')
+#if !defined(ghcjs_HOST_OS)
+  connCtx <- askJSM
+  liftIO $ registerContextWindow (contextId connCtx) scope
+#endif
+  -- A phone's window outlives its connection for a while
+  -- ('remoteWindowGone'), so it can come back to it.
+  when remote . liftIO . onScopeClose scope $ remoteWindowGone app wid remoteGen
   when remote . void . eval $ "localStorage.setItem('leksahRemoteWindow', '"
     <> T.pack (show (case wid of WindowId n -> n)) <> "')"
   -- A phone served by the Mac app has neither the Mac's native menu bar nor
@@ -2188,17 +2205,6 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- The colour palette (all --leksah-* tokens, dark + light) goes in first, so
   -- every stylesheet below resolves them; see "IDE.Web.Theme".
   metaLog "boot: helper JS eval'd, entering mainWidgetWithCss"
-  -- This window's lifetime ("IDE.Web.WindowScope"): the native close path
-  -- closes it ('closeWindowNetwork'), which unsubscribes the network from the
-  -- shared state and ends its frame loop.
-  scope <- liftIO newWindowScope
-  liftIO $ registerWindowScope (case wid of WindowId n -> n) scope
-  -- (and which browser connection it is, for the warp front end: a reload
-  -- retires the window — 'IDE.Web.WindowScope.connectionClosed')
-#if !defined(ghcjs_HOST_OS)
-  connCtx <- askJSM
-  liftIO $ registerContextWindow (contextId connCtx) scope
-#endif
   -- GUARDED attach ("IDE.Web.Attach"): reflex-dom's own frame loop has no
   -- exception handler, so anything escaping a performEvent/dyn body would
   -- end async event processing for this window — a frozen UI that still
@@ -2232,9 +2238,6 @@ jsMain showMenubar macTitlebar mbWid app = do
       -- …until it closes: process-wide JS must not keep evaluating into a
       -- page that is gone.
       liftIO $ onCurrentScopeClose unregister
-      -- A phone's window outlives its connection for a while
-      -- ('remoteWindowGone'), so it can come back to it.
-      when remote . liftIO . onCurrentScopeClose $ remoteWindowGone app wid remoteGen
       wlog wid "network attached"
       pb <- getPostBuild
       -- Leave the start-up state (commands gate on it).
@@ -2362,23 +2365,22 @@ linkOutline roots files = T.intercalate "\n" $
     exts = S.fromList [ drop 1 e | f <- files, let e = takeExtension f, length e > 1 ]
 
 -- | A path in terminal output, resolved to the project file it names (the
--- same rules the page used when it held the whole list): a leading @./@ or
--- git's @a/@ / @b/@ dropped; a path with a @/@ is the first file it is, or
+-- same rules the page used when it held the whole list): a path with a @/@
+-- is the first file it is, or
 -- is the end of; a bare file name only if exactly one file has it.  The map
 -- is the project files by file name.
+--
+-- The token arrives as the page normalised it ('norm' in 'termLinksJs':
+-- one leading @./@, or a diff's @a/@ \/ @b/@, already gone).  Stripping
+-- again here lost a real directory named @a@ or @b@ (@+++ b/b/src/Foo.hs@).
 resolveLinkToken :: Map FilePath [FilePath] -> String -> Maybe FilePath
-resolveLinkToken idx tok0
+resolveLinkToken idx tok
   | null tok  = Nothing
   | '/' `elem` tok = find (\c -> c == tok || ('/' : tok) `isSuffixOf` c) cands
   | otherwise = case cands of
       [c] -> Just c
       _   -> Nothing
   where
-    tok = case tok0 of
-      '.' : '/' : t -> t
-      'a' : '/' : t -> t
-      'b' : '/' : t -> t
-      t             -> t
     cands = M.findWithDefault [] (takeFileName tok) idx
 
 enumerateWorkspaceFiles :: Bool -> Bool -> [FilePath] -> IO [FilePath]
@@ -11572,8 +11574,11 @@ main showMenubar macTitlebar wid ctx = mdo
     -- Workspace ▸ Pair a Phone…: the phone app's pairing QR code, behind a
     -- warning ("IDE.Web.Widget.PairPhone").  Same bridge pattern.
     (pairPhoneReqE, firePairPhoneReq) <- newTriggerEvent
-    pairPhoneOpenD <- holdDyn False $ leftmost
-        [ True <$ pairPhoneReqE, False <$ pairPhoneCloseE ]
+    -- (holdUniqDyn: a second request while it is open must not rebuild it —
+    -- the old code would be torn down without being revoked, and stay
+    -- valid for its two minutes with no QR on screen.)
+    pairPhoneOpenD <- holdUniqDyn =<< holdDyn False (leftmost
+        [ True <$ pairPhoneReqE, False <$ pairPhoneCloseE ])
     pairPhoneCloseE <- switchHold never =<< dyn (ffor pairPhoneOpenD $ \case
         False -> return never
         True  -> pairPhoneDialog)
