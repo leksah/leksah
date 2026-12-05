@@ -1862,6 +1862,11 @@ jsMain showMenubar macTitlebar mbWid app = do
   wid <- liftIO $ if remote
     then mintRemoteWindow app
     else maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+  -- A phone served by the Mac app has neither the Mac's native menu bar nor
+  -- its title bar: it gets the web menu (☰), and no room is left for the
+  -- traffic-light buttons.
+  let showMenubar' = showMenubar || remote
+      macTitlebar' = macTitlebar && not remote
   -- Tag this context with its window id, so tooling (leksah-cmd js eval, which
   -- broadcasts to every context) can tell the windows apart.
   _ <- eval ("window.leksahWindowId = " <> T.pack (show (case wid of WindowId n -> n)))
@@ -1926,7 +1931,7 @@ jsMain showMenubar macTitlebar mbWid app = do
   _ <- eval terminalLinksJs
   -- Routes clicks on the links in an Agents-pane description (window.LeksahAgentLinks).
   _ <- eval agentLinksJs
-  _ <- eval (badgesJs showMenubar)
+  _ <- eval (badgesJs showMenubar')
 
   -- Defines window.LeksahTmux: the tmux C-b prefix interceptor attached to each
   -- xterm.  Enabled per the tmuxInterceptPrefix pref (mirrored in from reflex).
@@ -1937,6 +1942,8 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- pixel-mouse programs (farsee) see coordinates in the same units as their
   -- TIOCGWINSZ.  Applied in the CC widget's onData path.
   _ <- eval terminalMouseScaleJs
+  -- window.LeksahKeyBar: the on-screen terminal keys for phones.
+  _ <- eval terminalKeyBarJs
 
   -- Builds xterm linkHandlers for OSC 8 hyperlinks (window.LeksahOscLinks): a hover
   -- tooltip with the URL, and click-to-open for http(s) links.
@@ -2116,7 +2123,7 @@ jsMain showMenubar macTitlebar mbWid app = do
       -- cell write reaches each window as an async trigger fire into its own
       -- frame queue, so no cross-window lock or serialize dance exists.
       ctx <- newCtx app wid
-      appActionE <- main showMenubar macTitlebar wid ctx
+      appActionE <- main showMenubar' macTitlebar' wid ctx
       performEvent_ $ ffor appActionE $ \act -> do
           wlog wid "ENTER appAction"
           liftIO (act app)
@@ -3923,6 +3930,162 @@ leksahTmuxJs = T.unlines
 -- centre, clamped to the pane box.  Reports pass through untouched until
 -- setCellPx has arrived, and whenever the terminal is not in SGR_PIXELS
 -- encoding (cell coordinates mean the same thing in both worlds).
+-- | The terminal key bar (window.LeksahKeyBar): on a touch screen in narrow
+-- mode (the Leksah phone apps), while a terminal is on screen, a row of keys
+-- a phone keyboard lacks sits at the bottom: show/hide the keyboard, Esc,
+-- Tab, a sticky Ctrl (applies to the next key, from the bar or the
+-- keyboard), arrows that repeat while held, and Enter.  The layout follows
+-- the phone terminal apps people know (Termux's extra keys, Blink's smart
+-- keys, Termius's keyboard toolbar).
+--
+-- Plain JS on purpose: iOS raises the keyboard only for a focus() made
+-- inside a real tap, which a jsaddle round trip is not.  The keys feed the
+-- terminal with xterm's @input@, so they take the same onData path as typing
+-- ('terminalMouseScaleJs' registers each terminal and applies the sticky
+-- Ctrl).  The page is kept above the bar, and above the keyboard
+-- (visualViewport).
+terminalKeyBarJs :: Text
+terminalKeyBarJs = T.unlines
+  [ "window.LeksahKeyBar = (function(){"
+  , "  if (window.LeksahKeyBar) return window.LeksahKeyBar;"
+  , "  var root = document.documentElement;"
+  , "  var touch = /\\bLeksahRemote\\//.test(navigator.userAgent)"
+  , "    || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);"
+  , "  var terms = [], last = null, ctrl = false, sending = false, bar = null, ctrlKey = null, kbKey = null;"
+  , "  var BAR_H = 44;"
+  , "  function visible(t){"
+  , "    var el = t && t.element;"
+  , "    if (!el || !el.isConnected) return false;"
+  , "    var r = el.getBoundingClientRect();"
+  , "    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;"
+  , "  }"
+  , "  function target(){"
+  , "    if (last && visible(last)) return last;"
+  , "    for (var i = 0; i < terms.length; i++) if (visible(terms[i])) return terms[i];"
+  , "    return null;"
+  , "  }"
+  , "  function register(term){"
+  , "    if (terms.indexOf(term) >= 0) return;"
+  , "    terms.push(term);"
+  , "    var ta = term.textarea;"
+  , "    if (ta) ta.addEventListener('focus', function(){ last = term; update(); });"
+  , "    if (term.element) term.element.addEventListener('pointerdown', function(){ last = term; }, true);"
+  , "  }"
+  , "  var ctrlMap = { '@':0, ' ':0, '[':27, '\\\\':28, ']':29, '^':30, '_':31, '?':127 };"
+  , "  function filter(term, d){"
+  , "    if (sending || !ctrl || d.length !== 1) return d;"
+  , "    var c = d.charCodeAt(0), out = null;"
+  , "    if (c >= 97 && c <= 122) out = c - 96;"
+  , "    else if (c >= 65 && c <= 90) out = c - 64;"
+  , "    else if (d in ctrlMap) out = ctrlMap[d];"
+  , "    setCtrl(false);"
+  , "    return out === null ? d : String.fromCharCode(out);"
+  , "  }"
+  , "  function setCtrl(on){"
+  , "    ctrl = on;"
+  , "    if (ctrlKey) ctrlKey.classList.toggle('on', on);"
+  , "  }"
+  , "  function send(d){"
+  , "    var t = target(); if (!t) return;"
+  , "    sending = true;"
+  , "    try { t.input(d, true); } finally { sending = false; }"
+  , "  }"
+  , "  function arrow(k){"
+  , "    var t = target();"
+  , "    var app = t && t.modes && t.modes.applicationCursorKeysMode;"
+  , "    var code = { up:'A', down:'B', right:'C', left:'D' }[k];"
+  , "    if (ctrl) { setCtrl(false); return '\\x1b[1;5' + code; }"
+  , "    return (app ? '\\x1bO' : '\\x1b[') + code;"
+  , "  }"
+  , "  function keyboardUp(){"
+  , "    var t = target();"
+  , "    return !!(t && t.textarea && document.activeElement === t.textarea);"
+  , "  }"
+  , "  function key(label, title, act, opts){"
+  , "    var b = document.createElement('button');"
+  , "    b.type = 'button'; b.textContent = label; b.title = title;"
+  , "    b.setAttribute('aria-label', title);"
+  , "    var timer = null, rep = null;"
+  , "    function stop(){ clearTimeout(timer); clearInterval(rep); timer = rep = null; b.classList.remove('down'); }"
+  , "    b.addEventListener('pointerdown', function(e){"
+  , "      // Keep the terminal's focus (and so the keyboard) where it is."
+  , "      e.preventDefault();"
+  , "      if (opts && opts.click) return;"
+  , "      b.classList.add('down');"
+  , "      act();"
+  , "      if (opts && opts.repeat) timer = setTimeout(function(){ rep = setInterval(act, 70); }, 400);"
+  , "    });"
+  , "    ['pointerup','pointercancel','pointerleave'].forEach(function(ev){ b.addEventListener(ev, stop); });"
+  , "    // iOS shows the keyboard only for a focus() inside a real tap, so the"
+  , "    // keyboard key acts on click."
+  , "    if (opts && opts.click) b.addEventListener('click', function(e){ e.preventDefault(); act(); });"
+  , "    return b;"
+  , "  }"
+  , "  function build(){"
+  , "    var st = document.createElement('style');"
+  , "    st.textContent ="
+  , "      'html.leksah-keybar{height:var(--leksah-vvh,100%) !important}' +"
+  , "      'html.leksah-keybar .leksah{height:calc(100% - ' + BAR_H + 'px) !important}' +"
+  , "      '#leksah-keybar{position:fixed;left:0;right:0;height:' + BAR_H + 'px;z-index:900;display:none;' +"
+  , "        'box-sizing:border-box;padding:4px 4px calc(4px + env(safe-area-inset-bottom,0px)) 4px;gap:4px;' +"
+  , "        'background:var(--leksah-surface,#222);border-top:1px solid var(--leksah-border-control,#444);' +"
+  , "        'overflow-x:auto;-webkit-user-select:none;user-select:none;touch-action:manipulation}' +"
+  , "      'html.leksah-keybar #leksah-keybar{display:flex}' +"
+  , "      '#leksah-keybar button{flex:1 0 auto;min-width:36px;height:100%;padding:0 6px;border-radius:6px;' +"
+  , "        'border:1px solid var(--leksah-border-control,#555);background:var(--leksah-bg-sunken,#333);' +"
+  , "        'color:var(--leksah-fg,#ddd);font:15px -apple-system,system-ui,sans-serif;touch-action:manipulation}' +"
+  , "      '#leksah-keybar button.down,#leksah-keybar button.on{background:var(--leksah-accent,#3a6ea5);color:#fff}' +"
+  , "      '#leksah-keybar .gap{flex:0 0 6px}';"
+  , "    document.head.appendChild(st);"
+  , "    bar = document.createElement('div');"
+  , "    bar.id = 'leksah-keybar';"
+  , "    kbKey = key('⌨︎', 'Show or hide the keyboard', function(){"
+  , "      var t = target(); if (!t) return;"
+  , "      if (keyboardUp()) t.textarea.blur(); else t.focus();"
+  , "      setTimeout(update, 300);"
+  , "    }, { click: true });"
+  , "    ctrlKey = key('Ctrl', 'Control: applies to the next key', function(){ setCtrl(!ctrl); });"
+  , "    var gap = function(){ var s = document.createElement('span'); s.className = 'gap'; return s; };"
+  , "    [ kbKey,"
+  , "      key('Esc', 'Escape', function(){ setCtrl(false); send('\\x1b'); }),"
+  , "      key('Tab', 'Tab', function(){ setCtrl(false); send('\\t'); }),"
+  , "      ctrlKey,"
+  , "      gap(),"
+  , "      key('←', 'Left',  function(){ send(arrow('left')); },  { repeat: true }),"
+  , "      key('↑', 'Up',    function(){ send(arrow('up')); },    { repeat: true }),"
+  , "      key('↓', 'Down',  function(){ send(arrow('down')); },  { repeat: true }),"
+  , "      key('→', 'Right', function(){ send(arrow('right')); }, { repeat: true }),"
+  , "      gap(),"
+  , "      key('⏎', 'Enter', function(){ setCtrl(false); send('\\r'); })"
+  , "    ].forEach(function(b){ bar.appendChild(b); });"
+  , "    document.body.appendChild(bar);"
+  , "  }"
+  , "  // Shown in narrow mode on a touch screen while a terminal is on screen;"
+  , "  // the page then ends above the bar, and above the on-screen keyboard."
+  , "  function update(){"
+  , "    if (!touch) return;"
+  , "    if (!bar) { if (!document.body) return; build(); }"
+  , "    var on = root.classList.contains('leksah-narrow') && !!target();"
+  , "    root.classList.toggle('leksah-keybar', on);"
+  , "    var vv = window.visualViewport;"
+  , "    var h = vv ? vv.height : window.innerHeight;"
+  , "    var top = vv ? vv.offsetTop : 0;"
+  , "    root.style.setProperty('--leksah-vvh', Math.round(h) + 'px');"
+  , "    bar.style.top = Math.round(top + h - BAR_H) + 'px';"
+  , "    if (kbKey) kbKey.classList.toggle('on', keyboardUp());"
+  , "  }"
+  , "  if (touch) {"
+  , "    if (window.visualViewport) {"
+  , "      window.visualViewport.addEventListener('resize', update);"
+  , "      window.visualViewport.addEventListener('scroll', update);"
+  , "    }"
+  , "    document.addEventListener('focusout', function(){ setTimeout(update, 100); });"
+  , "    setInterval(update, 700);"
+  , "  }"
+  , "  return { register: register, filter: filter, update: update };"
+  , "})();"
+  ]
+
 terminalMouseScaleJs :: Text
 terminalMouseScaleJs = T.unlines
   [ "window.LeksahMouseScale = (function(){"
@@ -4017,7 +4180,9 @@ terminalMouseScaleJs = T.unlines
   , "      if (n > 0) { acc -= sign * n; hold(w.rep.repeat(n)); }"
   , "    }"
   , "    if (host) host.addEventListener('wheel', onWheel, { capture: true, passive: false });"
+  , "    if (window.LeksahKeyBar) window.LeksahKeyBar.register(term);"
   , "    var sub = term.onData(function(d){"
+  , "      if (window.LeksahKeyBar) d = window.LeksahKeyBar.filter(term, d);"
   , "      if (isWheel(d)) hold(d);"
   , "      else { flush(); cb(d); }"
   , "    });"
