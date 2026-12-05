@@ -30,7 +30,7 @@ import GHCJS.DOM.Node (contains)
 import qualified GHCJS.DOM.NodeList as NodeList
 import GHCJS.DOM.ParentNode (querySelector, querySelectorAll)
 import GHCJS.DOM.ResizeObserver (newResizeObserver, observe)
-import GHCJS.DOM.ResizeObserverCallback (newResizeObserverCallback)
+import GHCJS.DOM.ResizeObserverCallback (newResizeObserverCallbackAsync)
 import GHCJS.DOM.Types
        (Element(..), HTMLElement(..), IsElement, IsNode, IsParentNode, JSM, Node(..),
         toElement, uncheckedCastTo)
@@ -46,7 +46,9 @@ nextFrame k = do
 -- like every observer, it also fires once when observation starts).
 observeResize :: IsElement e => e -> JSM () -> JSM ()
 observeResize e k = do
-    ro <- newResizeObserver =<< newResizeObserverCallback (\_ _ -> k)
+    -- Asynchronous: the page doesn't wait for @k@ (see
+    -- "IDE.Web.Widget.ResizeObserver" for why that matters to a phone).
+    ro <- newResizeObserver =<< newResizeObserverCallbackAsync (\_ _ -> k)
     observe ro e Nothing
 
 -- | Does @n@ (or one of its descendants) hold the keyboard focus?

@@ -123,7 +123,7 @@ import IDE.Problems.Types (Loc(..), Pos(..), pointRange)
 import IDE.Reactive (readCell)
 import IDE.Web.Ctx (Ctx(..))
 import IDE.Web.Model
-       (TabKey, leksahWindows, webWindows, WebWindow(..),
+       (TabKey(..), leksahWindows, webWindows, WebWindow(..),
         LeksahWindow(..), PaneContent(..), PaneKind(..), LeafId(..))
 import IDE.Web.Events (TerminalEvents(..))
 import IDE.Web.WindowBridge (setFocusedLeaf)
@@ -573,6 +573,19 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             manualWinsRef <- liftIO $ newIORef (S.empty :: S.Set WindowId)
             let clampLeaf :: LeafId -> Maybe (WindowId, Int, Int) -> IO ()
                 clampLeaf lid mb = withMVar clampLock $ \_ -> do
+                  -- A leksah window that has moved to another OS window
+                  -- (the flipper, an agent card) is sized there now.  This
+                  -- copy is on its way out, but its last measurements and
+                  -- its teardown can arrive after the new copy has sized
+                  -- the window, a phone's especially; acting on them left
+                  -- a terminal moved back to the Mac at the phone's size.
+                  -- So it lets go of its clamps without touching tmux.
+                  ui <- readCell (appUi (cApp ctx))
+                  let shownIn = [ w | (w, ww) <- M.toList (ui ^. webWindows)
+                                    , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                  if not (null shownIn) && cWindowId ctx `notElem` shownIn
+                    then atomicModifyIORef' leafClampsRef (\m -> (M.delete lid m, ()))
+                    else do
                     old <- atomicModifyIORef' leafClampsRef $ \m ->
                         ( maybe (M.delete lid m)
                                 (\(w', _, _) -> M.insert lid w' m) mb
