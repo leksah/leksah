@@ -90,7 +90,7 @@ module IDE.Web.Claude
 import Control.Applicative ((<|>))
 import Control.Concurrent (forkIO)
 import Control.Exception (catch, SomeException)
-import Control.Monad (void, filterM, forM, forM_, mfilter, unless, when)
+import Control.Monad (void, filterM, forM, forM_, guard, mfilter, unless, when)
 
 import Data.Bits ((.&.), (.|.))
 import Data.Char (isAlphaNum)
@@ -341,9 +341,26 @@ claudeOwnSessionFiles = (`catch` \(_ :: SomeException) -> return []) $ do
         maybe [] pure . parseSessionFile Nothing <$> BS.readFile f
 
 -- | One @~\/.claude\/sessions\/*.json@, read on @host@ ('Nothing': here).
+--
+-- Claude Code rewrites the file in place, and a write shorter than the one
+-- before can leave the old tail behind it (seen: a stray @}@), after which
+-- the file is no longer valid JSON and Claude Code stops updating it.
+-- Rejecting it would make leksah forget the session's process — which pane
+-- it is in, and so which agent a pane attached to a background session
+-- shows.  The object at the front is the last thing written, so that is
+-- read instead: its ids still hold, but its status is frozen at whatever it
+-- was then, so it is left out.
+--
+-- A @"spare": true@ file is Claude Code's pre-started background process
+-- (@claude bg-spare@), waiting to become the next background session.
+-- Nobody has started a conversation in it, so it is not an agent; counting
+-- it gave it an agent name and a row of its own.
 parseSessionFile :: Maybe Text -> BS.ByteString -> Maybe ClaudeLive
 parseSessionFile host bytes = do
-  v <- decodeStrict' bytes
+  (v, repaired) <- case decodeStrict' bytes of
+    Just v  -> Just (v, False)
+    Nothing -> (\v -> (v, True)) <$> (leadingJsonObject bytes >>= decodeStrict')
+  guard (objField "spare" v /= Just True)
   p <- objField "pid" v
   i <- objField "sessionId" v
   let name    = mfilter (not . T.null) (objField "name" v)
@@ -354,12 +371,39 @@ parseSessionFile host bytes = do
     , clDir        = maybe "" (dropTrailingPathSeparator . T.unpack) (objField "cwd" v)
     , clName       = if derived then Nothing else name
     , clDerivedName = if derived then name else Nothing
-    , clStatus     = mfilter (not . T.null) (objField "status" v)
-    , clWaitingFor = mfilter (not . T.null) (objField "waitingFor" v)
+    , clStatus     = if repaired then Nothing
+                       else mfilter (not . T.null) (objField "status" v)
+    , clWaitingFor = if repaired then Nothing
+                       else mfilter (not . T.null) (objField "waitingFor" v)
     , clJob        = mfilter (not . T.null) (objField "jobId" v)
     , clKind       = mfilter (not . T.null) (objField "kind" v)
     , clHost       = host
     , clAgent      = "claude" }
+
+-- | The JSON object a byte string starts with (after any whitespace), up to
+-- its closing brace, whatever follows it; 'Nothing' if it doesn't start with
+-- one or never closes.  Only braces and brackets outside strings count.
+leadingJsonObject :: BS.ByteString -> Maybe BS.ByteString
+leadingJsonObject bytes
+  | BS.isPrefixOf "{" body = go 0 (0 :: Int) False False
+  | otherwise              = Nothing
+  where
+    body = BS.dropWhile (`elem` (" \t\r\n" :: String)) bytes
+    n    = BS.length body
+    go i depth inStr esc
+      | i >= n    = Nothing
+      | inStr     = case c of
+          _ | esc   -> go (i + 1) depth True False
+          '\\'      -> go (i + 1) depth True True
+          '"'       -> go (i + 1) depth False False
+          _         -> go (i + 1) depth True False
+      | c == '"'  = go (i + 1) depth True False
+      | c == '{' || c == '[' = go (i + 1) (depth + 1) False False
+      | c == '}' || c == ']' =
+          if depth <= 1 then Just (BS.take (i + 1) body)
+                        else go (i + 1) (depth - 1) False False
+      | otherwise = go (i + 1) depth False False
+      where c = BS.index body i
 
 -- | One background session (@claude --bg@, or one dispatched from @claude
 -- agents@), as the CLI's own @claude agents --json@ reports it — the one
