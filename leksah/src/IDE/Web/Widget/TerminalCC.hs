@@ -119,7 +119,7 @@ import Language.Javascript.JSaddle
         valToNumber, valToText)
 
 import IDE.App (appUi, getGlobalApp)
-import IDE.DebugLog (focusLog)
+import IDE.DebugLog (focusLog, metaLog)
 import IDE.Problems.Types (Loc(..), Pos(..), pointRange)
 import IDE.Reactive (readCell)
 import IDE.Web.Ctx (Ctx(..))
@@ -599,9 +599,10 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                                    , LeksahWinKey lwId `elem` _wwWide0 ww ]
                       ownsIt sh = null sh || cWindowId ctx `elem` sh
                   shownIn <- shownInNow
+                  -- Off unless LEKSAH_META_LOG is set ("IDE.DebugLog").
                   let clampLog msg = do
                         t <- getCurrentTime
-                        hPutStrLn stderr $ "LEK " <> takeWhile (/= ' ') (drop 11 (show t))
+                        metaLog $ takeWhile (/= ' ') (drop 11 (show t))
                           <> " [" <> show (cWindowId ctx) <> "] clamp "
                           <> T.unpack lwId <> " " <> show lid <> ": " <> msg
                   if not (ownsIt shownIn)
