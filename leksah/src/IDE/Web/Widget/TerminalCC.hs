@@ -141,10 +141,11 @@ import IDE.Web.SplitLayout
 import IDE.Web.Widget.LwView (publishLwGeom, lwGeom, modifyLeksahWindow)
 import IDE.Web.SnapRequest (requestSnapPane)
 import IDE.Web.WindowScope (onCurrentScopeClose)
+import qualified IDE.Web.Model as Model (WindowId(..))
 import IDE.Web.TerminalInput
        (registerTerminalCC, unregisterTerminalCC, registerCCStop,
         unregisterCCStop, registerTerminalSplits,
-        unregisterTerminalSplits, registerTerminalFocus, unregisterTerminalFocus,
+        unregisterTerminalSplits, registerTerminalFocus, unregisterTerminalFocus, windowFocusKey,
         isActiveTerminal)
 import IDE.Web.HostFlags (getBrowserHosted, flipHintText)
 import IDE.Web.JsaddleTunnel
@@ -829,7 +830,12 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             liftIO $ do
                 i1 <- registerTerminalFocus sessionId (fireFocusReq ())
                 i2 <- registerTerminalFocus lwId (fireFocusReq ())
-                writeIORef focusRegIdsRef [(sessionId, i1), (lwId, i2)]
+                -- …and under THIS OS window's key, for a terminal moved here
+                -- ('focusTerminalPaneAfterMove').
+                let Model.WindowId osWinN = cWindowId ctx
+                    wKey = windowFocusKey lwId osWinN
+                i3 <- registerTerminalFocus wKey (fireFocusReq ())
+                writeIORef focusRegIdsRef [(sessionId, i1), (lwId, i2), (wKey, i3)]
             performEvent_ $ ffor focusReqE $ \_ ->
                 liftIO $ writeIORef pendingFocusRef True
             -- A fresh connection can take a while to bring its window/panes up —

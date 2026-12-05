@@ -4139,7 +4139,7 @@ terminalKeyBarJs = T.unlines
   , "      }, { passive: true });"
   , "      term.element.addEventListener('touchend', function(){"
   , "        last = term;"
-  , "        if (!moved && !(term.textarea && document.activeElement === term.textarea)) term.focus();"
+  , "        if (!moved && !keyboardUp()) showKeyboard(term);"
   , "        setTimeout(update, 300);"
   , "      });"
   , "    }"
@@ -4170,9 +4170,25 @@ terminalKeyBarJs = T.unlines
   , "    if (ctrl) { setCtrl(false); return '\\x1b[1;5' + code; }"
   , "    return (app ? '\\x1bO' : '\\x1b[') + code;"
   , "  }"
+  , "  // Is the on-screen keyboard up?  Not \"is the terminal focused\": iOS lets"
+  , "  // a page focus the terminal without showing the keyboard (leksah focuses"
+  , "  // the active pane itself), so measure the keyboard instead: it takes the"
+  , "  // bottom of the visual viewport (iOS), or shrinks the whole page (Android,"
+  , "  // adjustResize).  fullH is the tallest seen at this width."
+  , "  var fullH = 0, fullW = 0;"
   , "  function keyboardUp(){"
-  , "    var t = target();"
-  , "    return !!(t && t.textarea && document.activeElement === t.textarea);"
+  , "    var vv = window.visualViewport;"
+  , "    var h = vv ? vv.height : window.innerHeight;"
+  , "    if (window.innerWidth !== fullW) { fullW = window.innerWidth; fullH = 0; }"
+  , "    fullH = Math.max(fullH, h, window.innerHeight);"
+  , "    return fullH - h > 120;"
+  , "  }"
+  , "  // Show the keyboard for terminal t.  Must run inside a tap.  A terminal"
+  , "  // already focused (without a keyboard) has to lose the focus first: a"
+  , "  // focus() on the focused element shows nothing."
+  , "  function showKeyboard(t){"
+  , "    if (t.textarea && document.activeElement === t.textarea) t.textarea.blur();"
+  , "    t.focus();"
   , "  }"
   , "  // A bar key.  On a touch screen it works on touch events, with"
   , "  // preventDefault on touchstart: that keeps the terminal's focus, and so"
@@ -4236,7 +4252,7 @@ terminalKeyBarJs = T.unlines
   , "    kbKey = key('⌨︎', 'Show or hide the keyboard', null, { tap: function(wasUp){"
   , "      var t = target(); if (!t) return;"
   , "      if (wasUp) { if (document.activeElement) document.activeElement.blur(); }"
-  , "      else t.focus();"
+  , "      else showKeyboard(t);"
   , "      setTimeout(update, 300);"
   , "    } });"
   , "    ctrlKey = key('Ctrl', 'Control: applies to the next key', function(){ setCtrl(!ctrl); });"
@@ -8921,7 +8937,7 @@ main showMenubar macTitlebar wid ctx = mdo
                   FlipTab (LeksahWinKey n') -> Just n'
                   FlipView n' _ -> Just n'
                   _ -> Nothing
-            liftIO $ mapM_ focusTerminalPaneAfterMove movedLw
+            liftIO $ mapM_ (\lw -> let WindowId me = wid in focusTerminalPaneAfterMove lw me) movedLw
           else do
             wlog wid ("crossFlip commit -> raise window " <> show n)
             liftIO $ requestRaiseWindow n
