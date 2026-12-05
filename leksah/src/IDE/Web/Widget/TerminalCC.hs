@@ -572,6 +572,8 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- set-option round trip runs once per window, not once per
             -- resize step (a divider drag is a storm of clamp updates).
             manualWinsRef <- liftIO $ newIORef (S.empty :: S.Set WindowId)
+            -- (diagnostic: the latest size each leaf asked for)
+            lastWantRef <- liftIO $ newIORef (M.empty :: M.Map LeafId (Int, Int))
             -- Is this leksah window shown in THIS OS window (or nowhere yet)?
             -- A copy left behind when it moves to another window (a phone)
             -- must not size tmux ('clampLeaf' lets go), and when it comes
@@ -622,15 +624,17 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                             (S.insert w' s, not (S.member w' s))
                         when fresh $ ccSetWindowManual cc w'
                         ccResizeWindow cc w' c r
+                        atomicModifyIORef' lastWantRef (\m -> (M.insert lid (c, r) m, ()))
                         -- (diagnostic: what tmux has a second later)
                         void . forkIO $ do
                             threadDelay 1000000
+                            latest <- M.lookup lid <$> readIORef lastWantRef
                             got <- ccCommand cc ("display-message -p -t " <> w'
                                      <> " '#{window_width}x#{window_height} #{window-size} by #{client_name}'")
                             clampLog ("tmux 1s after " <> show (c, r) <> ": " <> show got)
                             let want = T.pack (show c) <> "x" <> T.pack (show r)
                             case got of
-                              Right (l : _) | not (want `T.isPrefixOf` l) -> do
+                              Right (l : _) | latest == Just (c, r), not (want `T.isPrefixOf` l) -> do
                                 rr <- ccCommand cc ("resize-window -t " <> w' <> " -x " <> T.pack (show c)
                                                     <> " -y " <> T.pack (show r))
                                 got2 <- ccCommand cc ("display-message -p -t " <> w'
