@@ -9075,10 +9075,11 @@ main showMenubar macTitlebar wid ctx = mdo
     -- outside it.
     -- A phone's Welcome pane: "Switch pane…" opens the flipper as the title
     -- does; a pane button selects that pane here, as the flipper would.
-    let welcomeReqE = fmapMaybe (\m -> listToMaybe
-          [ r | (WelcomeKey _, dm) <- M.toList m
-              , Just (Identity r) <- [DM.lookup WelcomeTab dm] ]) tabE
-        welcomePaneE = attachWith
+    -- (A trigger of their own, fired by the Welcome tab: read back out of
+    -- 'tabE' they would feed 'selectTabE', which builds the tabs that make
+    -- 'tabE' — a causality loop, and the window never built.)
+    (welcomeReqE, fireWelcomeReq) <- newTriggerEvent
+    let welcomePaneE = attachWith
           (\rt k -> M.singleton (maybe "tall" fst (find ((== k) . snd) rt)) k)
           (current recentTabs) (fmapMaybe (^? _WelcomeShowPane) welcomeReqE)
     let titleFlipE = leftmost [ fmapMaybe (^? _ToolbarTitleClick) toolbarE
@@ -11841,7 +11842,7 @@ main showMenubar macTitlebar wid ctx = mdo
               (welcomeE, fireWelcome) <- newTriggerEvent
               _ <- withTabFont k $ do
                 reqE <- welcomeWidget ctx selectedE recentFilesD
-                performEvent_ (liftIO . fireWelcome <$> reqE)
+                performEvent_ ((\r -> liftIO (fireWelcome r >> fireWelcomeReq r)) <$> reqE)
                 return never
               return (toDM WelcomeTab welcomeE)
           BrowserKey n   -> toDM BrowserTab <$>
