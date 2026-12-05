@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -98,6 +99,21 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(buildStatusView(), FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        // Android 15 draws an app targeting it edge to edge: the WebView would
+        // run under the status bar (leksah's title bar and ☰ behind the clock)
+        // and under the keyboard, which no longer resizes the window
+        // (adjustResize).  Keep the page inside the system bars, the display
+        // cutout and the keyboard; the page then sees the keyboard as a
+        // smaller viewport, as the terminal key bar expects.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(WindowInsets.Type.ime())
+                v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+                WindowInsets.CONSUMED
+            }
+        }
         setContentView(root)
 
         // A three-finger tap: the most fingers down at once in one gesture.

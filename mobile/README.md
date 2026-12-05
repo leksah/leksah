@@ -207,6 +207,26 @@ cd mobile/android
 The first build downloads the Android Gradle plugin from Google's Maven.
 `minSdk` is 26 (Android 8), so the adaptive launcher icon is used everywhere.
 
+### Without a phone
+
+`shell.nix { withEmulator = true; }` adds the Android emulator and an API 35
+system image for this machine's architecture (a few GB):
+
+```
+cd mobile/android
+nix develop --impure --expr "import $(pwd)/shell.nix { withEmulator = true; }"
+echo no | avdmanager create avd -n leksah-test \
+  -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_6
+emulator -avd leksah-test &        # add -no-window to run it headless
+adb wait-for-device && ./build.sh --install
+```
+
+The emulator reaches the Mac at its LAN address, so pair it with the
+`https://192.168…` URL from `leksah-cmd remote url` (paste it into the app),
+or scan the QR code with the emulator's virtual camera. The URL holds the
+remote-access token: wipe the app's data when done (`adb shell pm clear
+org.leksah.remote`), or delete the virtual device.
+
 ## Icons
 
 Both apps' icons come from `leksah/osx/leksah-macapp.icns`:

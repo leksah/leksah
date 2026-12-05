@@ -10,15 +10,23 @@ let
   nixpkgs = builtins.fetchTree
     lock.nodes.${lock.nodes.haskellNix.inputs.nixpkgs-unstable}.locked;
 in
+#
+# `withEmulator = true` adds the emulator and an API 35 system image for this
+# Mac's architecture (a few GB), for trying the app without a phone:
+#   nix develop --impure --expr "import $(pwd)/shell.nix { withEmulator = true; }"
+# (see the README's "Without a phone").
 { pkgs ? import nixpkgs {
     config = { allowUnfree = true; android_sdk.accept_license = true; };
-  } }:
+  }
+, withEmulator ? false }:
 let
   android = pkgs.androidenv.composeAndroidPackages {
     platformVersions = [ "35" ];
     buildToolsVersions = [ "35.0.0" ];
-    includeEmulator = false;
-    includeSystemImages = false;
+    includeEmulator = withEmulator;
+    includeSystemImages = withEmulator;
+    systemImageTypes = [ "google_apis" ];
+    abiVersions = [ (if pkgs.stdenv.hostPlatform.isAarch64 then "arm64-v8a" else "x86_64") ];
     includeNDK = false;
   };
   sdk = "${android.androidsdk}/libexec/android-sdk";
