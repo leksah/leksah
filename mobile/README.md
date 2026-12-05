@@ -65,9 +65,12 @@ to `127.0.0.1`. So leksah also refuses:
 
 ## Pairing a phone
 
-In leksah on the Mac, choose **Workspace ▸ Pair a Phone…**. Then either point
-the iPhone's Camera at the code and tap **Open in Leksah**, or tap **Scan QR
-Code** in the app.
+In leksah on the Mac, choose **Workspace ▸ Pair a Phone…**. Then either:
+- **The phone's camera:** point it at the code and open the link in Leksah
+  (on an iPhone, tap **Open in Leksah**);
+- **In the app:** tap **Scan QR Code**. On Android this is Google's code
+  scanner from Play services: the app needs no camera permission, and gets
+  only the code's text.
 
 The QR code doesn't hold leksah's key. It holds a **one-time pairing code**:
 - **Trading it:** the app sends the code to
@@ -98,9 +101,10 @@ works where mDNS doesn't.
 You can paste the URL instead:
 1. Copy it on the Mac: `leksah-cmd remote url | head -1 | pbcopy`.
 2. In the app, tap **Paste**, then **Connect**. On an iPhone, Universal
-   Clipboard carries the URL across. The Android app has only Paste for now. The `.local` name keeps working when the
-computer's address changes. The phone must be on the same network as the
-computer.
+   Clipboard carries the URL across.
+
+The `.local` name keeps working when the computer's address changes. The
+phone must be on the same network as the computer.
 
 - **Where the URL is kept:** the iOS app keeps it in the Keychain, the Android
   app in its private preferences.
@@ -192,4 +196,6 @@ Both apps' icons come from `leksah/osx/leksah-macapp.icns`:
 - **Handoff:** with `LEKSAH_HANDOFF=1`, the successor instance serves on an
   ephemeral loopback port, with no HTTPS listener. Remote clients reach leksah
   only after a normal restart.
-- **Android** has been built but not yet tried on a device.
+- **Android** has been built but not yet tried on a device. Its Scan QR
+  Code needs Google Play services; without them, scan with the camera or
+  paste the URL.

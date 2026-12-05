@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- leksah serves plain HTTP on the LAN (see res/xml/network_security_config.xml). -->
+    <!-- leksah serves HTTPS with a pinned self-signed certificate; no cleartext
+         (res/xml/network_security_config.xml). -->
     <application
         android:label="Leksah"
         android:icon="@mipmap/ic_launcher"
@@ -12,10 +13,19 @@
             android:name=".MainActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|smallestScreenSize|uiMode"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- The pairing QR code's link (MainActivity.pairLink): the camera
+                 opens it here, never in a browser. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="org.leksah.remote" />
             </intent-filter>
         </activity>
     </application>

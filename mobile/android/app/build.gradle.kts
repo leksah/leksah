@@ -25,3 +25,9 @@ android {
     // BuildConfig.VERSION_NAME goes in the user agent (MainActivity).
     buildFeatures { buildConfig = true }
 }
+
+dependencies {
+    // Scan QR Code: Google's code scanner, from Play services.  It needs no
+    // camera permission; the app gets only the code's text.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+}
