@@ -31,6 +31,7 @@ module IDE.Web.WarpJSaddle
 #else
   ( jsaddleOrWatched
   , indexHtml
+  , notePageBuilt
   ) where
 
 
@@ -116,7 +117,7 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                         void (tryPutMVar closed ())
                     start `catch` \ConnectionGone -> return ()
                     writeIORef building False
-                    logPageStats stats
+                    logPageStats "connection closed; since the build" stats
                     readMVar closed
                 Just syncKey ->
                     M.lookup (T.decodeUtf8 $ LBS.toStrict syncKey) <$> readIORef syncHandlers >>= \case
@@ -265,7 +266,7 @@ notePong = do
 -- is the batch's last few names (scripts, strings, properties) before the
 -- question, which is usually enough to find the code.
 data PageStats = PageStats
-    { psStart   :: UTCTime
+    { psStart   :: IORef UTCTime        -- ^ since the connection, then since the build
     , psSent    :: IORef (Int, Int64)   -- ^ batches, bytes
     , psReplies :: IORef (Int, Int64)   -- ^ results, bytes
     , psSync    :: IORef (Int, Int64)   -- ^ blocking sync requests (XHR), reply bytes
@@ -279,7 +280,7 @@ pageStats :: IORef (M.Map T.Text PageStats)
 pageStats = unsafePerformIO (newIORef M.empty)
 
 newPageStats :: IO PageStats
-newPageStats = PageStats <$> getCurrentTime <*> newIORef (0, 0) <*> newIORef (0, 0)
+newPageStats = PageStats <$> (getCurrentTime >>= newIORef) <*> newIORef (0, 0) <*> newIORef (0, 0)
                          <*> newIORef (0, 0) <*> newIORef M.empty
 
 -- | If this batch asks the page a question, count it under its call site.
@@ -316,15 +317,31 @@ noteWaits st b = case A.toJSON b of
 countIn :: IORef (Int, Int64) -> Int64 -> IO ()
 countIn r n = atomicModifyIORef' r (\(c, b) -> ((c + 1, b + n), ()))
 
-logPageStats :: PageStats -> IO ()
-logPageStats st = do
+-- | Called by the page's entry point once its window is built (its frame
+-- loop running): logs what the build cost, and starts counting afresh for
+-- the rest of the connection (logged when it closes).
+notePageBuilt :: JSM ()
+notePageBuilt = do
+    ctx <- contextId <$> askJSM
+    liftIO $ do
+        mst <- M.lookup (T.pack (show ctx)) <$> readIORef pageStats
+        mapM_ (\st -> do
+                  logPageStats "built" st
+                  getCurrentTime >>= writeIORef (psStart st)
+                  mapM_ (\r -> writeIORef r (0, 0)) [psSent st, psReplies st, psSync st]
+                  writeIORef (psWaits st) M.empty)
+              mst
+
+logPageStats :: String -> PageStats -> IO ()
+logPageStats what st = do
     now <- getCurrentTime
     (sc, sb) <- readIORef (psSent st)
     (rc, rb) <- readIORef (psReplies st)
     (yc, yb) <- readIORef (psSync st)
     waits <- readIORef (psWaits st)
-    let ms = round (1000 * realToFrac (diffUTCTime now (psStart st)) :: Double) :: Int
-    IO.hPutStrLn IO.stderr $ "LEK page build over the websocket: " <> show ms <> " ms, "
+    start <- readIORef (psStart st)
+    let ms = round (1000 * realToFrac (diffUTCTime now start) :: Double) :: Int
+    IO.hPutStrLn IO.stderr $ "LEK page over the websocket, " <> what <> ": " <> show ms <> " ms, "
         <> show sc <> " batches (" <> show (sb `div` 1024) <> " KB) sent, "
         <> show rc <> " results (" <> show (rb `div` 1024) <> " KB) back, "
         <> show yc <> " blocking sync requests (" <> show (yb `div` 1024) <> " KB)"

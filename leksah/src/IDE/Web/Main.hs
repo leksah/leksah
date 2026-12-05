@@ -149,7 +149,7 @@ import qualified Language.Javascript.JSaddle.Warp as JSW (run)
 import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
-import IDE.Web.WarpJSaddle (jsaddleOrWatched)
+import IDE.Web.WarpJSaddle (jsaddleOrWatched, notePageBuilt)
 import IDE.Web.RemoteAccess (localGate, serveLeksah)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
@@ -2234,6 +2234,12 @@ jsMain showMenubar macTitlebar mbWid app = do
               _ -> return ())
 #endif
       return ()
+#if !defined(ghcjs_HOST_OS)
+  -- The window is built and its frame loop running: log what that cost a
+  -- browser page on the wire ("IDE.Web.WarpJSaddle"; nothing for the native
+  -- windows, which don't use the websocket).
+  notePageBuilt
+#endif
   liftIO $ threadDelay 1000000000
 
 #if !defined(ghcjs_HOST_OS)
