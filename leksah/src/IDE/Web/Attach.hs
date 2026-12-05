@@ -70,8 +70,7 @@ import System.Exit (ExitCode)
 import System.IO.Unsafe (unsafePerformIO)
 
 import GHCJS.DOM (currentDocumentUnchecked)
-import GHCJS.DOM.Document (createDocumentFragment, getBodyUnchecked, getHeadUnchecked)
-import GHCJS.DOM.Element (setInnerHTML)
+import GHCJS.DOM.Document (createDocumentFragment, getBodyUnchecked)
 import GHCJS.DOM.Node (getOwnerDocumentUnchecked, toNode)
 import GHCJS.DOM.Types (JSM)
 import qualified GHCJS.DOM.Types as DOM
@@ -90,7 +89,7 @@ import Reflex.TriggerEvent.Base (TriggerEventT, runTriggerEventT)
 import GHCJS.DOM.Types (MonadJSM, askJSM, runJSM)
 import qualified Language.Javascript.JSaddle as JS (eval)
 #if !defined(ghcjs_HOST_OS)
-import Language.Javascript.JSaddle (call, valToText, JSException(..))
+import Language.Javascript.JSaddle (call, toJSVal, valToText, JSException(..))
 import Language.Javascript.JSaddle.Types (JSContextRef(..))
 import System.Timeout (timeout)
 #endif
@@ -164,8 +163,19 @@ mainWidgetWithCssGuarded
   -> JSM ()
 mainWidgetWithCssGuarded scope remote onAbort css w = withJSContextSingleton $ \jsSing -> do
   doc <- currentDocumentUnchecked
-  headElement <- getHeadUnchecked doc
-  setInnerHTML headElement $ "<style>" <> T.unpack (decodeUtf8 css) <> "</style>"
+  -- The first build replaces the page's whole <head> with leksah's own
+  -- stylesheet.  A later one on the same page (a phone reconnecting: its
+  -- page, and every script leksah ran in it, lives on) replaces just that
+  -- stylesheet's text, keeping the <style>s those scripts added since (the
+  -- terminal key bar's, Monaco's token colours, the hover tips').
+  setCss <- JS.eval ("(function(css){"
+    <> "var s = document.getElementById('leksah-app-css');"
+    <> "if (s) { s.textContent = css; return; }"
+    <> "document.head.innerHTML = '';"
+    <> "s = document.createElement('style'); s.id = 'leksah-app-css'; s.textContent = css;"
+    <> "document.head.appendChild(s); })" :: T.Text)
+  cssVal <- toJSVal (decodeUtf8 css)
+  _ <- call setCss setCss [cssVal]
   body <- getBodyUnchecked doc
   attachGuarded scope remote onAbort body jsSing w
 
