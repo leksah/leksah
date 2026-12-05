@@ -295,6 +295,13 @@
 ## Web UI architecture (leksah/src/IDE/Web, the leksah library)
 - Front ends share code: `leksah-warp` (browser at http://127.0.0.1:3367/),
   `leksah-wkwebview` (macOS), `leksah-webkitgtk`.
+- **The UI server listens on loopback only** unless remote access is on
+  (`leksah-cmd remote enable` writes `~/.leksah-0.17/remote-access-token`).
+  Then it listens on every interface and `IDE.Web.RemoteAccess.remoteGate`
+  refuses other machines without the token. Every Warp server leksah starts
+  goes through `serverSettings` + `remoteGate` (`IDE.Web.Main`); keep it that
+  way: a page from that server can drive the whole IDE. The iOS/Android
+  remote clients in `mobile/` use this (see `mobile/README.md`).
 - **Do NOT set the WKWebView `uiDelegate`** — jsaddle-wkwebview uses it for its
   synchronous JS↔Haskell bridge. Overriding it silently breaks jsaddle, so the
   DOM/CSS never build (toolbar renders vertical, app unusable).

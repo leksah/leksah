@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- leksah's UI server speaks plain HTTP, on whatever LAN address or .local
+     name the user pairs with, so cleartext cannot be limited to a fixed
+     domain here.  The app only ever loads the server it was paired with. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
