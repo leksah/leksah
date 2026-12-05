@@ -72,7 +72,7 @@ import qualified Data.Map as M
         member, filter, filterWithKey, keysSet, singleton, mapWithKey, mapMaybe, empty, size, null, partition)
 import Data.Map (Map)
 import qualified Data.Set as S
-       (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList)
+       (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList, toAscList, union)
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Text (Text)
@@ -2325,6 +2325,50 @@ indexHtml = BS.unlines
 -- fresh boot to a 100% CPU halt — 'nub' (now an ordered-set dedup) and the
 -- sheer size of the result, which is marshalled into JS wholesale for the
 -- terminal link index.  Hence 'enumFileLimit'.
+-- | What a page's terminal link provider is given of the project files
+-- (@LeksahTermLinks.setProjectFiles@): for each project root, a line
+-- @=ROOT@ and then its entries down to two levels — a file at that depth,
+-- or the first two components of a deeper path with a trailing @/@ — and
+-- last a line @*EXT,EXT,…@ of the file extensions in use.  Enough to turn
+-- most non-project paths away on the page, and to settle shallow ones; the
+-- rest are asked of 'resolveLinkToken'.
+linkOutline :: [FilePath] -> [FilePath] -> Text
+linkOutline roots files = T.intercalate "\n" $
+       concat [ T.pack ('=' : r) : map T.pack (S.toAscList ks) | (r, ks) <- M.toAscList byRoot ]
+    ++ [ "*" <> T.intercalate "," (map T.pack (S.toAscList exts)) ]
+  where
+    -- longest first, so a project nested in another is its own root
+    rs = map snd . sort $ [ (negate (length r), r) | r <- nubOrd (map dropTrailingPathSeparator roots) ]
+    rootOf f = find (\r -> (r <> "/") `isPrefixOf` f) rs
+    byRoot = M.fromListWith S.union
+      [ (r, S.singleton (key2 (drop (length r + 1) f))) | f <- files, Just r <- [rootOf f] ]
+    key2 rel = case break (== '/') rel of
+      (a, '/' : rest) -> case break (== '/') rest of
+        (b, '/' : _) -> a <> "/" <> b <> "/"
+        _            -> rel
+      _ -> rel
+    exts = S.fromList [ drop 1 e | f <- files, let e = takeExtension f, length e > 1 ]
+
+-- | A path in terminal output, resolved to the project file it names (the
+-- same rules the page used when it held the whole list): a leading @./@ or
+-- git's @a/@ / @b/@ dropped; a path with a @/@ is the first file it is, or
+-- is the end of; a bare file name only if exactly one file has it.  The map
+-- is the project files by file name.
+resolveLinkToken :: Map FilePath [FilePath] -> String -> Maybe FilePath
+resolveLinkToken idx tok0
+  | null tok  = Nothing
+  | '/' `elem` tok = find (\c -> c == tok || ('/' : tok) `isSuffixOf` c) cands
+  | otherwise = case cands of
+      [c] -> Just c
+      _   -> Nothing
+  where
+    tok = case tok0 of
+      '.' : '/' : t -> t
+      'a' : '/' : t -> t
+      'b' : '/' : t -> t
+      t             -> t
+    cands = M.findWithDefault [] (takeFileName tok) idx
+
 enumerateWorkspaceFiles :: Bool -> Bool -> [FilePath] -> IO [FilePath]
 #if defined(ghcjs_HOST_OS)
 -- Browser demo: enumerate the mock tree (window.leksahDemoFiles).  Feeds the
@@ -4662,7 +4706,8 @@ terminalMouseScaleJs = T.unlines
 terminalLinksJs :: Text
 terminalLinksJs = T.unlines
   [ "window.LeksahTermLinks = (function(){"
-  , "  var byBase = new Map();"
+  , "  var roots = [], outline = new Map(), exts = new Set();"
+  , "  var cache = new Map(), pending = new Map(), askSeq = 0, waiters = new Map();"
   , "  var ctrlHeld = false;"
   -- When off (a preference), the provider claims no links, so OSC 8 hyperlinks in
   -- the output aren't shadowed by our file/identifier matching.
@@ -4755,32 +4800,89 @@ terminalLinksJs = T.unlines
   , "    if (rid !== shownRid || !tip) return;"
   , "    if (text && text.length){ tip.innerHTML = fmtTip(text); } else { hideTip(); }"
   , "  }"
-  -- (paths: an array, or the paths one per line in a single string — how
-  -- Haskell sends them: an array of ~10,000 paths is a jsaddle command, and
-  -- later a free, per path.)
-  , "  function setProjectFiles(paths){"
-  , "    if (typeof paths === 'string') paths = paths ? paths.split('\\n') : [];"
-  , "    byBase = new Map();"
-  , "    for (var i=0;i<paths.length;i++){"
-  , "      var p = paths[i];"
-  , "      var b = p.substring(p.lastIndexOf('/')+1);"
-  , "      var a = byBase.get(b);"
-  , "      if (a) a.push(p); else byBase.set(b,[p]);"
+  -- The page does NOT hold the workspace's file list (a phone would be sent
+  -- ~14,000 paths on every connection).  It holds an OUTLINE: each project
+  -- root ("=ROOT"), its entries down to two levels (deeper directories as
+  -- "a/b/"), and the file extensions in use ("*hs,nix,…").  'resolve' settles
+  -- from that what it can — an unknown extension, an absolute path outside the
+  -- roots or the outline, a shallow file — and the rest are asked of leksah,
+  -- which holds the full list ('resolveLinkToken'), and cached until the list
+  -- changes.
+  , "  function setProjectFiles(text){"
+  , "    roots = []; outline = new Map(); exts = new Set(); cache = new Map();"
+  , "    var cur = null, lines = text ? String(text).split('\\n') : [];"
+  , "    for (var i=0;i<lines.length;i++){"
+  , "      var l = lines[i];"
+  , "      if (l.charAt(0) === '='){ cur = new Set(); roots.push(l.slice(1)); outline.set(l.slice(1), cur); }"
+  , "      else if (l.charAt(0) === '*'){ l.slice(1).split(',').forEach(function(e){ if (e) exts.add(e); }); }"
+  , "      else if (cur && l) cur.add(l);"
   , "    }"
+  , "    roots.sort(function(a,b){ return b.length - a.length; });"
   , "  }"
-  , "  function resolve(tok){"
-  , "    if (!tok) return null;"
-  , "    if (tok.slice(0,2)==='./') tok = tok.slice(2);"
+  , "  function norm(tok){"
+  , "    if (tok.slice(0,2)==='./') return tok.slice(2);"
   -- git diff paths carry an a/ or b/ prefix (--- a/src/Foo.hs, +++ b/src/Foo.hs).
-  , "    else if (tok.slice(0,2)==='a/' || tok.slice(0,2)==='b/') tok = tok.slice(2);"
-  , "    var b = tok.substring(tok.lastIndexOf('/')+1);"
-  , "    var c = byBase.get(b);"
-  , "    if (!c || !c.length) return null;"
-  , "    if (tok.indexOf('/') >= 0){"
-  , "      for (var i=0;i<c.length;i++){ if (c[i]===tok || c[i].endsWith('/'+tok)) return c[i]; }"
+  , "    if (tok.slice(0,2)==='a/' || tok.slice(0,2)==='b/') return tok.slice(2);"
+  , "    return tok;"
+  , "  }"
+  , "  function key2(rel){ var p = rel.split('/'); return p.length > 2 ? p[0] + '/' + p[1] + '/' : rel; }"
+  -- A path (string), null (not a project file), or undefined (leksah must say).
+  , "  function local(tok){"
+  , "    var b = tok.substring(tok.lastIndexOf('/')+1), dot = b.lastIndexOf('.');"
+  , "    if (dot <= 0 || !exts.has(b.slice(dot+1))) return null;"
+  , "    if (tok.charAt(0) === '/'){"
+  , "      for (var i=0;i<roots.length;i++){"
+  , "        var r = roots[i];"
+  , "        if (tok.slice(0, r.length+1) !== r + '/') continue;"
+  , "        var rel = tok.slice(r.length+1), k = key2(rel);"
+  , "        if (!outline.get(r).has(k)) return null;"
+  , "        return k === rel ? tok : undefined;"
+  , "      }"
   , "      return null;"
   , "    }"
-  , "    return c.length===1 ? c[0] : null;"
+  -- A two-level relative path the outline has under exactly one root.
+  , "    if (tok.indexOf('/') >= 0 && key2(tok) === tok){"
+  , "      var hits = roots.filter(function(r){ return outline.get(r).has(tok); });"
+  , "      if (hits.length === 1) return hits[0] + '/' + tok;"
+  , "    }"
+  , "    return undefined;"
+  , "  }"
+  -- Synchronous: what is known now.  An unsettled token is noted in 'misses'
+  -- (while a provideLinks pass collects them) and counts as no link for now.
+  , "  var misses = null;"
+  , "  function resolve(tok){"
+  , "    if (!tok) return null;"
+  , "    tok = norm(tok);"
+  , "    var l = local(tok);"
+  , "    if (l !== undefined) return l;"
+  , "    if (cache.has(tok)) return cache.get(tok);"
+  , "    if (misses && misses.indexOf(tok) < 0) misses.push(tok);"
+  , "    return null;"
+  , "  }"
+  -- Ask leksah about tokens (one call for all of a line's), then call done —
+  -- after 3s regardless, so a lost answer can't leave a line without links.
+  , "  function ask(toks, done){"
+  , "    var need = toks.filter(function(t){ return !cache.has(t) && !pending.has(t); });"
+  , "    var id = ++askSeq, finished = false;"
+  , "    function fin(){ if (finished) return; finished = true; waiters.delete(id); done(); }"
+  , "    waiters.set(id, { toks: toks, fin: fin });"
+  , "    if (need.length && window.leksahResolvePaths){"
+  , "      need.forEach(function(t){ pending.set(t, true); });"
+  , "      window.leksahResolvePaths(id, need.join('\\n'));"
+  , "    }"
+  , "    setTimeout(fin, 3000);"
+  , "    check();"
+  , "  }"
+  , "  function check(){"
+  , "    waiters.forEach(function(w){"
+  , "      if (w.toks.every(function(t){ return cache.has(t); })) w.fin();"
+  , "    });"
+  , "  }"
+  -- leksah's answers, one line per token asked (empty: not a project file).
+  , "  function resolved(id, toksText, ansText){"
+  , "    var toks = String(toksText).split('\\n'), ans = String(ansText).split('\\n');"
+  , "    for (var i=0;i<toks.length;i++){ pending.delete(toks[i]); cache.set(toks[i], ans[i] ? ans[i] : null); }"
+  , "    check();"
   , "  }"
   , "  var RE = /(\\/?(?:[\\w.+\\-]+\\/)*[\\w.+\\-]+\\.[A-Za-z][\\w]*)(?::(\\d+))?(?::(\\d+))?/g;"
   -- Claude Code edit headers, e.g. \"Update(src/Foo.hs)\"; a diff follows.
@@ -4860,12 +4962,13 @@ terminalLinksJs = T.unlines
   , "        activate: function(ev){ if (ev.preventDefault) ev.preventDefault(); onLookup(tok, (ev&&ev.clientX)||0, (ev&&ev.clientY)||0); }"
   , "      };"
   , "    }"
-  , "    term.registerLinkProvider({ provideLinks: function(y, cb){"
-  , "      try {"
-  , "        if (!enabled){ cb(undefined); return; }"
+  -- The links of line y.  A path leksah has yet to settle counts as no link
+  -- ('resolve'); provideLinks collects those, asks once, and computes again.
+  , "    function linksOf(y){"
+  , "        if (!enabled) return undefined;"
   , "        var buf = term.buffer && term.buffer.active;"
   , "        var line = buf && buf.getLine(y-1);"
-  , "        if (!line){ cb(undefined); return; }"
+  , "        if (!line) return undefined;"
   , "        var text = line.translateToString(true);"
   , "        var links = [];"
   , "        var consumed = [];"
@@ -4875,8 +4978,7 @@ terminalLinksJs = T.unlines
   , "          ID.lastIndex = 0;"
   , "          var im;"
   , "          while ((im = ID.exec(text))){ links.push(mkLook(im.index+1, im.index+im[0].length, y, im[0])); }"
-  , "          cb(links.length ? links : undefined);"
-  , "          return;"
+  , "          return links.length ? links : undefined;"
   , "        }"
   -- Update(file): the diff starts a couple of lines below.  Take the line
   -- number at the start of the line-after-next and jump to it + 3 (the likely
@@ -4896,7 +4998,7 @@ terminalLinksJs = T.unlines
   , "              var ci = dm.index;"
   , "              links.push(mkLink(cs+ci+1, cs+ci+dm[0].length, y, dm[0], gov, srcLn, ci+1, srcLn, ci));"
   , "            }"
-  , "            if (links.length){ cb(links); return; }"
+  , "            if (links.length) return links;"
   , "          }"
   , "        }"
   -- URLs first (and marked consumed, so the file-path regex can't re-match
@@ -4943,11 +5045,21 @@ terminalLinksJs = T.unlines
   , "          var col = m[3] ? parseInt(m[3],10) : 1;"
   , "          links.push(mkLink(m.index+1, m.index+m[0].length, y, m[0], abs, ln, col, m[2] ? parseInt(m[2],10) : 0, m[3] ? col-1 : -1));"
   , "        }"
-  , "        cb(links.length ? links : undefined);"
-  , "      } catch(e){ cb(undefined); }"
+  , "        return links.length ? links : undefined;"
+  , "    }"
+  , "    term.registerLinkProvider({ provideLinks: function(y, cb){"
+  , "      var found;"
+  , "      try { misses = []; found = linksOf(y); } catch(e){ found = undefined; }"
+  , "      var asked = misses; misses = null;"
+  , "      if (!asked.length){ cb(found); return; }"
+  , "      ask(asked, function(){"
+  , "        var again;"
+  , "        try { again = linksOf(y); } catch(e){ again = undefined; }"
+  , "        cb(again);"
+  , "      });"
   , "    }});"
   , "  }"
-  , "  return { setProjectFiles: setProjectFiles, attach: attach, setEnabled: setEnabled, resolveHover: resolveHover };"
+  , "  return { setProjectFiles: setProjectFiles, resolved: resolved, attach: attach, setEnabled: setEnabled, resolveHover: resolveHover };"
   , "})();"
   ]
 
@@ -10089,18 +10201,32 @@ main showMenubar macTitlebar wid ctx = mdo
                                      <> "): " <> show (length fs)
             fireWsFiles fs
     workspaceFilesD <- holdUniqDyn =<< holdDyn [] wsFilesE
-    performEvent_ $ ffor (updated workspaceFilesD) $ \fs -> liftIO $
-        IO.hPutStrLn IO.stderr $ "LEK [" <> show wid <> "] project file index sent: " <> show (length fs)
-    -- Keep the terminal link provider's project-file index in sync, so terminal
-    -- output only turns real project files into Ctrl-clickable links.  Only
-    -- when the set CHANGES (it is re-enumerated on every build of this widget
-    -- and every refresh), and as ONE string, a path a line: as a list it was
-    -- a jsaddle command per path and a free per path — ~22,000 commands and
-    -- 1.5 MB for a workspace with haskell.nix in it, which a phone paid for
-    -- over Wi-Fi each time.
-    performEvent_ $ ffor (updated workspaceFilesD) $ \files ->
+    -- The terminal link provider ('termLinksJs') gets an OUTLINE of the
+    -- project files (each root, two levels down, the extensions in use:
+    -- 'linkOutline'), and asks here about the paths it cannot settle from it
+    -- ('resolveLinkToken', against the full list).  The full list was ~14,000
+    -- paths (a jsaddle command each, until it went as one string), and a
+    -- phone was sent it on every connection; the outline is ~1,300 lines.
+    -- Sent when the file set changes.
+    linkIndexRef <- liftIO (newIORef M.empty)
+    performEvent_ $ ffor (attach (current pkgDirsD) (updated workspaceFilesD)) $ \(roots, files) -> do
+        liftIO . writeIORef linkIndexRef $
+            M.fromListWith (flip (++)) [ (takeFileName f, [f]) | f <- files ]
         liftJSM . void $ jsg ("LeksahTermLinks" :: Text) ^. js1 ("setProjectFiles" :: Text)
-          (T.intercalate "\n" (map T.pack files))
+          (linkOutline roots files)
+    linkAskPb <- getPostBuild
+    performEvent_ $ ffor linkAskPb $ \_ -> liftJSM $ do
+        w <- jsg ("window" :: Text)
+        void $ w ^. jss ("leksahResolvePaths" :: Text) (asyncFunction $ \_ _ args -> case args of
+            (idV : toksV : _) -> do
+                toksT <- valToText toksV
+                idx <- liftIO (readIORef linkIndexRef)
+                let ans = map (maybe "" T.pack . resolveLinkToken idx . T.unpack) (T.splitOn "\n" toksT)
+                void $ jsg ("LeksahTermLinks" :: Text) ^. js3 ("resolved" :: Text) idV toksT
+                         (T.intercalate "\n" ans)
+            _ -> return ())
+    performEvent_ $ ffor (updated workspaceFilesD) $ \fs -> liftIO $
+        IO.hPutStrLn IO.stderr $ "LEK [" <> show wid <> "] project file outline sent: " <> show (length fs) <> " files"
     -- Drive the provider on/off from the "Clickable file paths…" preference: when
     -- off it claims no links, leaving OSC 8 hyperlinks in the output unobstructed.
     termLinksEnabledD <- holdUniqDyn (tcFileLinks . cfgTerminal <$> prefsD)
