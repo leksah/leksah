@@ -32,7 +32,9 @@ module IDE.Web.Widget.Welcome
   , nextWelcomeId
   ) where
 
+import Control.Lens ((^.))
 import Control.Monad (forM_, void, unless)
+import qualified Data.Map as M
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.List (isPrefixOf)
@@ -50,14 +52,15 @@ import Language.Javascript.JSaddle (eval, liftJSM)
 
 import Reflex
        (Dynamic, Event, ffor, getPostBuild, holdUniqDyn,
-        leftmost, never, zipDyn)
+        leftmost, never, zipDyn, current, sample, switchHold)
 import Reflex.Dom.Core
-       (EventName(..), _element_raw, blank, divClass, dyn_, elAttr, elAttr',
+       (EventName(..), _element_raw, blank, divClass, dyn, dyn_, elAttr, elAttr',
         elClass, elClass', domEvent, text, (=:))
 
 import IDE.Web.Chord (toGlyphs)
-import IDE.Web.Ctx (Ctx)
-import IDE.Web.Events (WelcomeEvents)
+import IDE.Web.Ctx (Ctx(..))
+import IDE.Web.Events (WelcomeEvents(..), TabKey(..))
+import IDE.Web.Model (webWindows, _wwRemote)
 import IDE.Web.Frame (MonadWidget, performEvent_)
 import IDE.Web.Dom (focusElement)
 import IDE.Web.Keybindings
@@ -203,9 +206,12 @@ welcomeWidget
                             --   pulse), as every other pane widget gets
   -> Dynamic t [FilePath]   -- ^ recently opened files, most recent first
   -> m (Event t WelcomeEvents)
-welcomeWidget _ctx selectedE recentD = do
+welcomeWidget ctx selectedE recentD = do
   -- Read once: the recent-file rows show @~/…@ rather than the full home path.
   home <- liftIO getHomeDirectory
+  -- A phone's window (it stays one for its life) gets the phone page.
+  ui0 <- sample (current (cUi ctx))
+  let phone = maybe False _wwRemote (M.lookup (cWindowId ctx) (ui0 ^. webWindows))
   kmD     <- keymapDyn
   recentU <- holdUniqDyn recentD
   -- The root is FOCUSABLE, and takes focus when the tab is selected.  Nothing
@@ -215,10 +221,12 @@ welcomeWidget _ctx selectedE recentD = do
   -- Without this the Welcome pane is the one pane you cannot close, which is
   -- absurd for the pane a user most often wants gone.  @tabindex=-1@ keeps it
   -- out of the tab order: focusable by click and by us, not by ⇥.
-  (rootEl, _) <- elAttr' "div" ("class" =: "welcome" <> "tabindex" =: "-1") $
+  (rootEl, reqE) <- elAttr' "div" ("class" =: "welcome" <> "tabindex" =: "-1") $
     -- Rebuilt on a keymap reload or a change to the recent list — both rare,
     -- and the pane holds no state of its own worth preserving across one.
-    dyn_ (uncurry (render home) <$> zipDyn kmD recentU)
+    if phone
+      then switchHold never =<< dyn (renderPhone home <$> recentU)
+      else never <$ dyn_ (uncurry (render home) <$> zipDyn kmD recentU)
   -- postBuild as well as the pulse: a Welcome pane is only ever created into a
   -- window that has nothing else in it, so it IS the visible tab and cannot be
   -- stealing focus from a background one.  (They are never restored, so the
@@ -226,7 +234,74 @@ welcomeWidget _ctx selectedE recentD = do
   pb <- getPostBuild
   performEvent_ $ ffor (leftmost [selectedE, pb]) $ \_ ->
       liftJSM $ focusElement (_element_raw rootEl)
-  return never
+  return reqE
+
+-- | The Welcome pane on a phone.  None of the Mac's start actions mean much
+-- there (they open native panels and OS windows on the Mac), nor do its
+-- keyboard tips; what a phone wants is a way to the panes it can't reach
+-- from a tab bar, the recent files, and how the touch gestures work.  Every
+-- action is sent to this (the phone's) window as a 'WelcomeEvents'.
+renderPhone
+  :: forall t m. MonadWidget t m
+  => FilePath -> [FilePath] -> m (Event t WelcomeEvents)
+renderPhone home recent = divClass "wc-inner wc-phone" $ do
+    divClass "wc-hero" $ do
+      elAttr "img" ("class" =: "wc-mark" <> "src" =: markSrc
+                     <> "alt" =: "" <> "aria-hidden" =: "true") blank
+      divClass "wc-hero-text" $ do
+        divClass "wc-title" $ text "Leksah"
+        divClass "wc-sub" $
+          text ("On your phone · version " <> T.pack (showVersion P.version))
+    goE <- divClass "wc-card" $ do
+      divClass "wc-card-title" $ text "Go to"
+      leftmost <$> mapM goRow
+        [ ("Switch pane…", "Everything open, here and on the Mac. Tapping the title bar does this too.", WelcomeSwitch)
+        , ("Agents",    "The Claude Code sessions, as a tree of who forked whom.", WelcomeShowPane AgentsKey)
+        , ("Terminals", "Every tmux session, window and pane.",                    WelcomeShowPane TerminalsKey)
+        , ("Workspace", "The projects and their files.",                           WelcomeShowPane WorkspaceKey)
+        , ("Errors",    "Errors and warnings from the language servers.",          WelcomeShowPane ErrorsKey) ]
+    recentE <- if null recent then return never else
+      divClass "wc-card wc-wide" $ do
+        divClass "wc-card-title" $ text "Recent files"
+        leftmost <$> mapM recentRow (take 6 recent)
+    divClass "wc-card wc-wide" $ do
+      divClass "wc-card-title" $ text "On the phone"
+      divClass "wc-tips" $ forM_ phoneTips $ \(title, body) ->
+        divClass "wc-tip" $ do
+          divClass "wc-tip-title" $ text title
+          divClass "wc-tip-body" $ text body
+    return (leftmost [goE, recentE])
+  where
+    goRow (label, blurb, req) = do
+      (e, _) <- elClass' "div" "wc-action" $ do
+        divClass "wc-action-main" $ elClass "span" "wc-action-label" $ text label
+        divClass "wc-action-blurb" $ text blurb
+      return (req <$ domEvent Click e)
+    recentRow fp = do
+      (e, _) <- elAttr' "div" ("class" =: "wc-recent-row" <> "title" =: T.pack fp) $ do
+        elClass "span" "wc-recent-name" $ text (T.pack (takeFileName fp))
+        elClass "span" "wc-recent-dir"  $ text (prettyDir home fp)
+      return (WelcomeOpenFile fp <$ domEvent Click e)
+
+-- | The phone page's tips: how the touch gestures map onto leksah.
+phoneTips :: [(Text, Text)]
+phoneTips =
+  [ ( "Switching"
+    , "Tap the title bar for the list of panes: this window's, and the Mac's. \
+      \Picking one of the Mac's brings it here." )
+  , ( "Typing"
+    , "Tap a terminal to bring up the keyboard. The bar above it has Esc, Tab, \
+      \Ctrl, the arrows and Enter; ⌨︎ hides the keyboard." )
+  , ( "Links"
+    , "Tap a file name or a URL in a terminal to open it here." )
+  , ( "Bigger rows"
+    , "Pinch the Workspace and Terminals lists to make their rows bigger or smaller." )
+  , ( "Coming back"
+    , "Switch away and come back within ten minutes, and this window is as you \
+      \left it. After that its tabs go back to the Mac." )
+  , ( "Menus"
+    , "☰ opens leksah's menus." )
+  ]
 
 render
   :: forall t m. MonadWidget t m
@@ -467,3 +542,16 @@ welcomeCss = do
     "cursor" -: "pointer"
   ".welcome .wc-link:hover" ? ("text-decoration" -: "underline")
   ".welcome .wc-dot" ? ("margin" -: "0 8px")
+
+  -- The phone page: rows sized for a finger, less padding round the edge.
+  ".welcome .wc-phone" ? ("padding" -: "18px 12px 28px 12px")
+  ".welcome .wc-phone .wc-mark" ? ("width" -: "3.2em")
+  ".welcome .wc-phone .wc-card" ? ("margin-top" -: "14px")
+  ".welcome .wc-phone .wc-action" ? do
+    "padding" -: "10px 10px"
+    "min-height" -: "44px"
+    "box-sizing" -: "border-box"
+  ".welcome .wc-phone .wc-action-label" ? ("font-size" -: "1.1em")
+  ".welcome .wc-phone .wc-recent-row" ? ("padding" -: "10px 10px")
+  ".welcome .wc-phone .wc-action:active, .welcome .wc-phone .wc-recent-row:active" ?
+    ("background" -: "var(--leksah-hover)")

@@ -49,7 +49,7 @@ import GHC.Profiling (requestHeapCensus)
 #endif
 import Control.Lens (view, (^.), (^..), (^?), (?~), (.~), (%~), (<&>), _Just)
 import Control.Applicative ((<|>), optional)
-import Control.Monad (foldM, forever, forM, forM_, guard, unless, when, void)
+import Control.Monad (foldM, forever, forM, forM_, guard, mfilter, unless, when, void)
 import Control.Monad.IO.Class (MonadIO(..))
 
 import Data.ByteString (ByteString)
@@ -317,7 +317,7 @@ import IDE.Web.Events
        (IDEWidget(..), TabEvents(..), TabKey(..), TerminalEvents(..),
         FindbarEvents(..), FlipItem(..),
         KeymapEvents(..),
-        _ToolbarCommand, _ToolbarTitleClick, _ToolbarMenuClick, _MenubarCommand, _KeymapCommand, _PackageCommand,
+        _ToolbarCommand, _ToolbarTitleClick, _WelcomeShowPane, _WelcomeSwitch, _ToolbarMenuClick, _MenubarCommand, _KeymapCommand, _PackageCommand,
         _ProjectPackageEvents, _ProjectCommand, _NewTerminal, _SelectTerminal,
         _CloseTerminal, _SelectTerminalWindow, _SelectTerminalPane,
         _NewRemoteTerminal, _SelectRemoteHost, _ToggleRemoteStartup, _WakeRemoteHost,
@@ -1616,8 +1616,9 @@ dropRemoteWindow app wid = do
 -- one window only, so none is listed twice); @tw@ keeps its own active tab.
 mergeWide0 :: WebWindow -> WebWindow -> WebWindow
 mergeWide0 gone tw =
-  tw { _wwWide0 = _wwWide0 tw ++ filter (`notElem` _wwWide0 tw) (_wwWide0 gone)
-     , _wwActive = _wwActive tw <|> _wwActive gone }
+  tw { _wwWide0 = _wwWide0 tw ++ filter (\k -> k `notElem` _wwWide0 tw && not (isWelcome k)) (_wwWide0 gone)
+     , _wwActive = _wwActive tw <|> (mfilter (not . isWelcome) (_wwActive gone)) }
+  where isWelcome k = case k of WelcomeKey _ -> True; _ -> False
 
 -- | The windows a session file keeps.  A remote (phone) window is not one of
 -- them — the phone gets a new window when it next connects — but its tabs
@@ -8856,8 +8857,11 @@ main showMenubar macTitlebar wid ctx = mdo
     -- flipper spans all windows; terminals are excluded (already global via the
     -- pane tree).  Selecting one raises its owning window (the ownership split
     -- below), rather than stealing it into this window.
+    -- (Not their Welcome panes: a Welcome only fills an empty window, and a
+    -- phone's is for the phone.)
+    let notWelcome k = case k of WelcomeKey _ -> False; _ -> True
     otherTabsD <- holdUniqDyn
-      ((\wins -> [ k | (w, ww) <- M.toList wins, w /= wid, k <- _wwWide0 ww ]) <$> webWindowsD)
+      ((\wins -> [ k | (w, ww) <- M.toList wins, w /= wid, k <- _wwWide0 ww, notWelcome k ]) <$> webWindowsD)
     hiddenWinsD   <- holdUniqDyn ((^. hiddenWindows) <$> ide)
     flipLiveD <- holdUniqDyn (buildFlipItems <$> leksahWindowsD' <*> flipMruD <*> recentTabs <*> otherTabsD <*> allTreeD <*> hiddenWinsD)
     -- The list the flipper shows.  It updates freely while hidden (labels, tabs),
@@ -9064,7 +9068,16 @@ main showMenubar macTitlebar wid ctx = mdo
     -- Clicking the title (the active pane's details) opens the flipper on the
     -- current entry, in any window; pick with a click, dismiss with a click
     -- outside it.
-    let titleFlipE = fmapMaybe (^? _ToolbarTitleClick) toolbarE
+    -- A phone's Welcome pane: "Switch pane…" opens the flipper as the title
+    -- does; a pane button selects that pane here, as the flipper would.
+    let welcomeReqE = fmapMaybe (\m -> listToMaybe
+          [ r | (WelcomeKey _, dm) <- M.toList m
+              , Just (Identity r) <- [DM.lookup WelcomeTab dm] ]) tabE
+        welcomePaneE = attachWith
+          (\rt k -> M.singleton (maybe "tall" fst (find ((== k) . snd) rt)) k)
+          (current recentTabs) (fmapMaybe (^? _WelcomeShowPane) welcomeReqE)
+    let titleFlipE = leftmost [ fmapMaybe (^? _ToolbarTitleClick) toolbarE
+                              , () <$ fmapMaybe (^? _WelcomeSwitch) welcomeReqE ]
     -- …dropping down from where the title was clicked ('flipAtTitleJs'),
     -- placed before it shows.
     performEvent_ $ ffor (gate (not <$> current narrowD) titleFlipE) $ \_ ->
@@ -11636,7 +11649,7 @@ main showMenubar macTitlebar wid ctx = mdo
           -- C-b w (tmux prefix interceptor): show + focus the Terminals pane,
           -- exactly like the ⌥⌘N side-pane navigation it rides through here.
           , ("tall" =: TerminalsKey) <$ activateTerminalsE ]
-        selectTabE = leftmost [flipTabE, restoreVisibleE, ("wide1" =: GrepKey) <$ grepReqE
+        selectTabE = leftmost [flipTabE, welcomePaneE, restoreVisibleE, ("wide1" =: GrepKey) <$ grepReqE
                               , ("wide1" =: GrepKey) <$ lspRefsE
                               -- ⌘-drag cancel with a plain-tab source: a real
                               -- select of that tab (flips any peek back).
@@ -11817,8 +11830,15 @@ main showMenubar macTitlebar wid ctx = mdo
           TeamKey        -> toDM TeamTab <$> teamWidget
           ManagerKey     -> toDM ManagerTab <$> managerWidget
           ShortcutsKey   -> toDM ShortcutsTab <$> withTabFont k (shortcutsWidget ctx)
-          WelcomeKey _   -> toDM WelcomeTab <$>
-              withTabFont k (welcomeWidget ctx selectedE recentFilesD)
+          -- ('withTabFont' is fixed at @Event t ()@ by its other uses, so the
+          -- Welcome's requests come out through a trigger.)
+          WelcomeKey _   -> do
+              (welcomeE, fireWelcome) <- newTriggerEvent
+              _ <- withTabFont k $ do
+                reqE <- welcomeWidget ctx selectedE recentFilesD
+                performEvent_ (liftIO . fireWelcome <$> reqE)
+                return never
+              return (toDM WelcomeTab welcomeE)
           BrowserKey n   -> toDM BrowserTab <$>
               withTabFont k (browserWidget n selectedE (constDyn True))
           GitLogKey d b  -> toDM GitLogTab <$> do
@@ -12144,6 +12164,7 @@ main showMenubar macTitlebar wid ctx = mdo
         activatedPaneE = fmapMaybe sideBottomOf $ leftmost
             [ fmapMaybe id (updated activePaneD)
             , fmapMaybe (listToMaybe . M.elems) flipTabE
+            , fmapMaybe (listToMaybe . M.elems) welcomePaneE
             -- ⌥⌘N / ⌃⌘N navigation focuses the pane it shows, like the flipper.
             , fmapMaybe (listToMaybe . M.elems) numSelTabE ]
     performEvent_ $ ffor activatedPaneE $ \(_, sel) -> do

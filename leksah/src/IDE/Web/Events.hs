@@ -189,9 +189,16 @@ type ShortcutsEvents = ()
 type TeamEvents = ()
 -- | The Manager pane talks to the manager through IO — nothing outward.
 type ManagerEvents = ()
--- | The Welcome pane acts entirely through the process-global request hooks
--- (open panels, new window, preferences) — nothing outward.
-type WelcomeEvents = ()
+-- | What a Welcome pane asks of its own window.  A Mac window's Welcome acts
+-- through the process-global request hooks (open panels, new window,
+-- preferences) and sends none of these; a phone's has no use for those and
+-- opens things in the phone's window instead.
+data WelcomeEvents
+  = WelcomeShowPane TabKey    -- ^ bring up a side/bottom pane (Agents, …)
+  | WelcomeOpenFile FilePath  -- ^ open a recent file
+  | WelcomeSwitch             -- ^ open the flipper
+
+makePrisms ''WelcomeEvents
 -- | The browser pane keeps its navigation state to itself.
 type BrowserEvents = ()
 type StatusbarEvents = ()
