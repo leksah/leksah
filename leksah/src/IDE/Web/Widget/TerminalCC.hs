@@ -572,7 +572,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- set-option round trip runs once per window, not once per
             -- resize step (a divider drag is a storm of clamp updates).
             manualWinsRef <- liftIO $ newIORef (S.empty :: S.Set WindowId)
-            -- (diagnostic: the latest size each leaf asked for)
+            -- The latest size each leaf asked for (see the check in 'clampLeaf').
             lastWantRef <- liftIO $ newIORef (M.empty :: M.Map LeafId (Int, Int))
             -- Is this leksah window shown in THIS OS window (or nowhere yet)?
             -- A copy left behind when it moves to another window (a phone)
@@ -606,7 +606,6 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                       clampLog ("let go (shown in " <> show shownIn <> ") wanted " <> show mb)
                       atomicModifyIORef' leafClampsRef (\m -> (M.delete lid m, ()))
                     else do
-                    clampLog ("apply " <> show mb)
                     old <- atomicModifyIORef' leafClampsRef $ \m ->
                         ( maybe (M.delete lid m)
                                 (\(w', _, _) -> M.insert lid w' m) mb
@@ -625,21 +624,28 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                         when fresh $ ccSetWindowManual cc w'
                         ccResizeWindow cc w' c r
                         atomicModifyIORef' lastWantRef (\m -> (M.insert lid (c, r) m, ()))
-                        -- (diagnostic: what tmux has a second later)
+                        -- Check a second later, and resize again if tmux
+                        -- hasn't taken it.  A terminal brought back from
+                        -- the phone sends its size on a control client it
+                        -- has only just started, while the phone's is going
+                        -- away; that resize (the @if-shell@ above) has been
+                        -- seen to leave the window at the phone's size, no
+                        -- error, while a plain @resize-window@ a second later
+                        -- works.  Not for a window several leksahs share
+                        -- (grouped): its size is the smallest of theirs.
                         void . forkIO $ do
                             threadDelay 1000000
                             latest <- M.lookup lid <$> readIORef lastWantRef
                             got <- ccCommand cc ("display-message -p -t " <> w'
-                                     <> " '#{window_width}x#{window_height} #{window-size} by #{client_name}'")
-                            clampLog ("tmux 1s after " <> show (c, r) <> ": " <> show got)
+                                     <> " '#{window_width}x#{window_height} #{session_grouped}'")
                             let want = T.pack (show c) <> "x" <> T.pack (show r)
                             case got of
-                              Right (l : _) | latest == Just (c, r), not (want `T.isPrefixOf` l) -> do
+                              Right (l : _) | latest == Just (c, r)
+                                            , [sz, "0"] <- T.words l, sz /= want -> do
                                 rr <- ccCommand cc ("resize-window -t " <> w' <> " -x " <> T.pack (show c)
                                                     <> " -y " <> T.pack (show r))
-                                got2 <- ccCommand cc ("display-message -p -t " <> w'
-                                          <> " '#{window_width}x#{window_height}'")
-                                clampLog ("plain resize-window: " <> show rr <> " -> " <> show got2)
+                                clampLog ("tmux had " <> T.unpack sz <> ", not " <> T.unpack want
+                                          <> "; resized again: " <> show rr)
                               _ -> return ()
                 -- The plain client size stays container-sized at the global
                 -- font: a ceiling for windows no leaf currently clamps.
