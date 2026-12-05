@@ -6,11 +6,12 @@ import SwiftUI
 // screen WKWebView pointed at it.  Nothing of the IDE runs on the phone: the
 // builds, terminals, language servers and agents all stay on the Mac.
 //
-// Pairing: on the Mac, `leksah-cmd remote enable` makes a token and prints a
-// URL such as http://my-mac.local:3367/?leksah-token=….  Paste it into the
-// connect screen (Universal Clipboard carries a copy on the Mac to the phone).
-// The app keeps it in the Keychain and opens it on every launch; leksah
-// exchanges the token for a cookie and redirects to the IDE.
+// Pairing: leksah's Workspace ▸ Pair a Phone… shows a QR code holding a
+// one-time code (org.leksah.remote://…), which the app trades for the
+// remote-access token over the pinned connection (ServerStore.accept).  Or
+// paste the https URL `leksah-cmd remote url` prints.  The app keeps the
+// https URL in the Keychain and opens it on every launch; leksah exchanges
+// the token for a cookie and redirects to the IDE.
 @main
 struct LeksahApp: App {
     @StateObject private var server = ServerStore()
@@ -20,6 +21,12 @@ struct LeksahApp: App {
             RootView()
                 .environmentObject(server)
                 .preferredColorScheme(.dark)
+                // A pairing link from the Camera app (org.leksah.remote://…).
+                .onOpenURL { url in
+                    if !server.accept(url.absoluteString) {
+                        server.askAgain(because: "That is not a leksah pairing code.")
+                    }
+                }
         }
     }
 }
@@ -30,6 +37,7 @@ struct RootView: View {
     var body: some View {
         if let url = server.pairingURL, !server.showingConnect {
             RemoteView(url: url)
+                .id(url)
                 .ignoresSafeArea(.container, edges: .bottom)
                 .background(Color(red: 0.12, green: 0.12, blue: 0.13))
         } else {

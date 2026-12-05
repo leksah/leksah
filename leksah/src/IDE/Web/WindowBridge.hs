@@ -74,6 +74,7 @@ import IDE.Web.SplitOpenRequest (SplitTarget, nextSplitOpenRequest)
 import IDE.Web.AddProjectRequest (nextAddProjectRequest)
 import IDE.Web.PickPathRequest (nextPickedPath)
 import IDE.Web.AddServerRequest (nextAddServerRequest)
+import IDE.Web.PairPhoneRequest (nextPairPhoneRequest)
 import IDE.Web.RemoteSettingsRequest (nextRemoteSettings)
 import IDE.Ws.Types (ProjectKey)
 
@@ -131,6 +132,7 @@ data WindowBridge = WindowBridge
   , wbNewWorktree :: FilePath -> IO ()
                                       -- ^ New Claude Session in Worktree… modal
   , wbAddServer  :: IO ()             -- ^ Add Server… modal
+  , wbPairPhone  :: IO ()             -- ^ Pair a Phone… modal
   , wbRemoteSettings :: ProjectKey -> IO ()
                                       -- ^ per-project remote settings modal
   }
@@ -177,7 +179,8 @@ closeWindowMerge quit wid = withApp $ \app -> do
                       target = case u ^. activeWindow of
                                  Just a | a /= wid, M.member a rest -> a
                                  _ -> fst (M.findMin rest)
-                      merge tw = tw & wwWide0  %~ (++ cl ^. wwWide0)
+                      -- (a tab both showed — a shared terminal — once)
+                      merge tw = tw & wwWide0  %~ (\w0 -> w0 ++ filter (`notElem` w0) (cl ^. wwWide0))
                                     & wwActive %~ (<|> cl ^. wwActive)
                   in u & webWindows   .~ M.adjust merge target rest
                        & activeWindow .~ Just target
@@ -257,6 +260,8 @@ startWindowBridgeDrains app = do
     nextNewWorktreeRequest >>= \d -> route app (`wbNewWorktree` d)
   drain "bridge-drain-addserver" $
     nextAddServerRequest >> route app wbAddServer
+  drain "bridge-drain-pairphone" $
+    nextPairPhoneRequest >> route app wbPairPhone
   drain "bridge-drain-remotesettings" $
     nextRemoteSettings >>= \pk -> route app (`wbRemoteSettings` pk)
 

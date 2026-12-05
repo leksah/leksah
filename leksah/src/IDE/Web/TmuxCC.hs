@@ -649,37 +649,46 @@ ccSetWindowManual cc win =
 -- authoritative over the window it displays while a regular client is also
 -- attached (iTerm2 does the same).
 --
--- A window another leksah shows too (its session is in a group — a viewer
--- session, "IDE.Web.TmuxServer") gets the SMALLEST size any of them wants:
--- this leksah records its own on the window (@\@leksah_size_VIEWER@, with the
--- session it views through), and the host's 'fitWindowScript' sizes it.  So
--- no viewer's terminal is ever taller or wider than its pane (a top line
--- cut off); the larger one has unused space instead.
-ccResizeWindow :: CC -> WindowId -> Int -> Int -> IO ()
-ccResizeWindow cc win w h = do
-    viewer <- viewerId
+-- A window shown in more than one place gets the SMALLEST size any of them
+-- wants: another leksah (its session is in a group — a viewer session,
+-- "IDE.Web.TmuxServer"), or, with @shared@, another OS window of this one
+-- (an agent opened on the phone while the Mac shows it).  Each records its
+-- own wanted size on the window (@\@leksah_size_VIEWER-wN@: this leksah's
+-- viewer id and @who@, its OS window), with its session and control client,
+-- and the fit script ('IDE.Web.TmuxServer.fitWindowScript') sizes the window.
+-- So no view of it is ever taller or wider than its pane (a top line cut
+-- off); the larger one has unused space instead.
+ccResizeWindow :: CC -> Text -> Bool -> WindowId -> Int -> Int -> IO ()
+ccResizeWindow cc who shared win w h = do
+    key <- sizeKey who
     let size = T.pack (show w) <> "x" <> T.pack (show h)
-    ccSend cc $ "set-option -F -w -t " <> win <> " @leksah_size_" <> viewer
-                <> " \"" <> size <> " #{client_session}\""
-    ccSendNested cc $ "if-shell -F -t " <> win <> " \"#{session_grouped}\""
+    ccSend cc $ "set-option -F -w -t " <> win <> " " <> key
+                <> " \"" <> size <> " #{client_session} #{client_name}\""
+    ccSendNested cc $ "if-shell -F -t " <> win <> " \"" <> (if shared then "1" else "#{session_grouped}") <> "\""
                 <> " \"run-shell -b 'sh ~/.leksah/fit-window.sh " <> win <> " >/dev/null 2>&1; true'\""
                 <> " \"resize-window -t " <> win
                 <> " -x " <> T.pack (show w) <> " -y " <> T.pack (show h) <> "\""
 
 -- | Back to the default sizing policy, e.g. when the widget stops
 -- displaying that window.
--- (On a window another leksah shows too, only this leksah's own wanted size
--- goes — the window is refitted to the others' — its policy stays theirs.)
-ccClearWindowSize :: CC -> WindowId -> IO ()
-ccClearWindowSize cc win = do
-    viewer <- viewerId
-    -- (an ungrouped window drops this leksah's recorded size too, which
+-- (On a window shown elsewhere too — another leksah, or with @shared@ another
+-- OS window of this one — only this view's wanted size goes, and the window
+-- is refitted to the others'; its policy stays theirs.)
+ccClearWindowSize :: CC -> Text -> Bool -> WindowId -> IO ()
+ccClearWindowSize cc who shared win = do
+    key <- sizeKey who
+    -- (an ungrouped window drops this view's recorded size too, which
     -- 'ccResizeWindow' sets whichever kind it is)
-    ccSendNested cc $ "if-shell -F -t " <> win <> " \"#{session_grouped}\""
-                <> " \"set-option -w -t " <> win <> " -u @leksah_size_" <> viewer
+    ccSendNested cc $ "if-shell -F -t " <> win <> " \"" <> (if shared then "1" else "#{session_grouped}") <> "\""
+                <> " \"set-option -w -t " <> win <> " -u " <> key
                 <> " ; run-shell -b 'sh ~/.leksah/fit-window.sh " <> win <> " >/dev/null 2>&1; true'\""
                 <> " \"set-option -w -t " <> win <> " -u window-size"
-                <> " ; set-option -w -t " <> win <> " -u @leksah_size_" <> viewer <> "\""
+                <> " ; set-option -w -t " <> win <> " -u " <> key <> "\""
+
+-- | The window option holding the size this view (this leksah's OS window
+-- @who@) wants for a window.
+sizeKey :: Text -> IO Text
+sizeKey who = (\viewer -> "@leksah_size_" <> viewer <> who) <$> viewerId
 
 -- | Is the client still running?
 ccAlive :: CC -> IO Bool

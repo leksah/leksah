@@ -47,10 +47,11 @@ echo "built $app"
 if [ "${1:-}" = "--install" ]; then
   device="${2:-}"
   if [ -z "$device" ]; then
-    # The one connected iPhone or iPad.
-    # (a physical device's identifier is 8-16 hex digits; simulators' are UUIDs)
+    # The one reachable iPhone or iPad: by cable ("connected") or over the
+    # network ("available (paired)").  (A physical device's identifier is
+    # 8-16 hex digits; simulators' are UUIDs.)
     device=$(clean xcrun devicectl list devices 2>/dev/null \
-      | grep -E ' connected ' | grep -E 'iPhone|iPad' \
+      | grep -E ' connected |available \(paired\)' | grep -E 'iPhone|iPad' \
       | grep -oE '\b[0-9A-F]{8}-[0-9A-F]{16}\b' || true)
     [ "$(echo "$device" | grep -c .)" = 1 ] || {
       echo "connect one iPhone or iPad, or name it: ./build.sh --install DEVICE" >&2

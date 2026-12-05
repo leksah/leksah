@@ -35,10 +35,14 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         ITSAppUsesNonExemptEncryption: false
-        # leksah serves plain HTTP on the LAN: allow it for local hosts only
-        # (private addresses and .local names), not the internet.
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
+        # The pairing QR code's scheme (ServerStore.pairLink), so the Camera
+        # app offers "Open in Leksah" and never opens it in Safari.
+        CFBundleURLTypes:
+          - CFBundleURLName: org.leksah.remote.pair
+            CFBundleURLSchemes:
+              - org.leksah.remote
+        NSCameraUsageDescription: >-
+          Leksah scans the pairing QR code leksah shows (Workspace ▸ Pair a Phone…), to connect to your Mac.
         NSLocalNetworkUsageDescription: >-
           Leksah connects to the leksah IDE running on your Mac.
         # Empty unless build.sh is given LEKSAH_PAIRING_URL.

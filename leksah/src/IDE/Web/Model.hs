@@ -158,6 +158,11 @@ data WebWindow = WebWindow
                                    --   self-describing on disk, and a later
                                    --   edit to 'zoomLadder' can't reinterpret
                                    --   saved sessions.
+  , _wwRemote :: Bool              -- ^ a page on another machine (a phone),
+                                   --   connected over the HTTPS remote-access
+                                   --   port: never saved in the session, and
+                                   --   dropped when its connection goes
+                                   --   (see 'IDE.Web.Main.jsMain').
   } deriving (Eq, Show)
 
 -- | A flipper (Ctrl-Tab) target: an ordinary tab, an individual tmux pane

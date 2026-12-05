@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UIKit
 import WebKit
@@ -42,6 +43,10 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
         // The cookie leksah sets for the token must outlive the app.
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
+        // leksah's page sees "LeksahRemote/" in the user agent and uses its
+        // narrow (phone) layout at any width, landscape included.
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        config.applicationNameForUserAgent = "Mobile/15E148 LeksahRemote/\(version)"
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -178,6 +183,33 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { reload() }
+
+    // leksah's certificate is self-signed, so the system can't vouch for it:
+    // accept it exactly when its SHA-256 fingerprint is the one in the pairing
+    // URL, and refuse every other certificate for leksah's host, even one the
+    // system would trust.  Other hosts get the system's usual checks.
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                 completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = space.serverTrust,
+              space.host.lowercased() == url.host?.lowercased()
+        else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if let fp = ServerStore.fingerprint(of: trust), fp == ServerStore.certPin(of: url) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            DispatchQueue.main.async {
+                self.showError("The leksah at \(self.url.host ?? "?") is not the one this phone "
+                    + "paired with: its certificate is different. If you reset remote access "
+                    + "(leksah-cmd remote reset), pair again with the new URL; otherwise "
+                    + "something on the network may be pretending to be your Mac.")
+            }
+        }
+    }
 
     // MARK: WKUIDelegate: the page's alert/confirm/prompt and new windows
 

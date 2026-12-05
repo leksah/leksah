@@ -57,7 +57,6 @@ import Network.WebSockets
 
 import Language.Javascript.JSaddle (askJSM)
 import Language.Javascript.JSaddle.Run (runJavaScript)
-import Language.Javascript.JSaddle.Run.Files (indexHtml)
 import Language.Javascript.JSaddle.Types (Batch, JSM, JSContextRef(..))
 
 import IDE.Web.WindowScope (ConnectionGone(..), connectionClosed)
@@ -155,7 +154,25 @@ jsaddleOrWatched opts entryPoint otherApp = do
     return $ websocketsOr opts wsApp syncHandler
 
 indexResponse :: Response
-indexResponse = W.responseLBS H.status200 [("Content-Type", "text/html")] indexHtml
+indexResponse = W.responseLBS H.status200 [("Content-Type", "text/html; charset=utf-8")] indexHtml
+
+-- | jsaddle's index page, plus a viewport: without one a phone lays the page
+-- out 980 px wide and shrinks it, so leksah's narrow mode never comes on.
+-- (Desktop browsers ignore it.)
+indexHtml :: ByteString
+indexHtml = LBS.intercalate "\n"
+    [ "<!DOCTYPE html>"
+    , "<html>"
+    , "<head>"
+    , "<meta charset=\"utf-8\">"
+    , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no\">"
+    , "<title>JSaddle</title>"
+    , "</head>"
+    , "<body>"
+    , "</body>"
+    , "<script src=\"/jsaddle.js\"></script>"
+    , "</html>"
+    ]
 
 textOf :: DataMessage -> Maybe ByteString
 textOf = \case

@@ -22,4 +22,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // BuildConfig.VERSION_NAME goes in the user agent (MainActivity).
+    buildFeatures { buildConfig = true }
 }

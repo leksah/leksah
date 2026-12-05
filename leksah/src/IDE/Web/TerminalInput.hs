@@ -28,6 +28,9 @@ module IDE.Web.TerminalInput
   , registerCCStop
   , unregisterCCStop
   , stopCCFor
+  , stopCCForTab
+  , ccStopKey
+  , localViewers
   , registerTerminalSplits
   , unregisterTerminalSplits
   , registerTerminalFocus
@@ -247,17 +250,24 @@ registerTerminalCC = registerKeyed ccRegistry
 unregisterTerminalCC :: Text -> Integer -> IO ()
 unregisterTerminalCC = unregisterKeyed ccRegistry
 
--- | Install session @n@'s control-client teardown, first running (on a fresh
--- thread, so a slow detach never blocks the new client's setup) any prior one
--- for the same session — the stale client left behind by the window this
--- session's tab just moved away from.  Returns an id identifying this
--- registration, to be passed back to 'unregisterCCStop'.
-registerCCStop :: Text -> IO () -> IO Integer
-registerCCStop n stop = do
+-- | Install the control-client teardown of leksah window @lw@'s tab in OS
+-- window @osWin@ (registry key 'ccStopKey'), first running (on a fresh
+-- thread, so a slow detach never blocks the new client's setup) every prior
+-- one for the same tab that no window still needs: this window's own previous
+-- client (a reconnect), and the stale client left behind by a window the tab
+-- just moved away from.  A client of a window in @showing@ (the OS windows
+-- that show the tab now: a tab SHARED by two) is kept.  Returns an id
+-- identifying this registration, to be passed back to 'unregisterCCStop'.
+registerCCStop :: Text -> Text -> [Text] -> IO () -> IO Integer
+registerCCStop lw osWin showing stop = do
     myId  <- atomicModifyIORef' ccStopCounter $ \i -> (i + 1, i + 1)
+    let n = ccStopKey lw osWin
+        stale k = ccStopKeyLw k == lw
+                  && (k == n || T.drop 1 (T.dropWhile (/= '@') k) `notElem` showing)
     prior <- atomicModifyIORef' ccStopRegistry $ \m ->
-                (M.insert n (myId, stop) m, M.lookup n m)
-    forM_ prior $ \(_, s) -> runStop s
+                let (old, kept) = M.partitionWithKey (\k _ -> stale k) m
+                in (M.insert n (myId, stop) kept, M.elems old)
+    forM_ prior $ \(_, s') -> runStop s'
     return myId
 
 -- | Drop and run session @n@'s teardown — but only if the registered client is
@@ -270,13 +280,41 @@ unregisterCCStop n myId = do
                     _                       -> (m, Nothing)
     forM_ mine runStop
 
--- | Stop whatever control client is registered for @n@ (a leksah window id)
--- and forget it: the window it served has gone for good — e.g. a window on a
--- REMOTE session, closed — and nothing else would ever detach it.
+-- | Stop every control client registered for leksah window @n@ (in any OS
+-- window: see 'ccStopKey') and forget them: the window they served has gone
+-- for good — e.g. a window on a REMOTE session, closed — and nothing else
+-- would ever detach them.
 stopCCFor :: Text -> IO ()
 stopCCFor n = do
-    mine <- atomicModifyIORef' ccStopRegistry $ \m -> (M.delete n m, M.lookup n m)
+    mine <- atomicModifyIORef' ccStopRegistry $ \m ->
+        let (gone, kept) = M.partitionWithKey (\k _ -> ccStopKeyLw k == n) m
+        in (kept, M.elems gone)
     forM_ mine (runStop . snd)
+
+-- | Stop the control client one OS window keeps for leksah window @lw@: that
+-- window no longer shows the tab ("Close Here" on a tab another window shows
+-- too), and reflex gives the widget no destructor to detach it.
+stopCCForTab :: Text -> Text -> IO ()
+stopCCForTab lw osWin = do
+    let k = ccStopKey lw osWin
+    mine <- atomicModifyIORef' ccStopRegistry $ \m -> (M.delete k m, M.lookup k m)
+    forM_ mine (runStop . snd)
+
+-- | The registry key for leksah window @lw@'s control client in OS window
+-- @osWin@.  One per (tab, OS window): a tab one window shows replaces its
+-- own previous client (a reconnect), but a tab SHARED by two windows (an
+-- agent opened on the phone while the Mac shows it) keeps a client in each.
+ccStopKey :: Text -> Text -> Text
+ccStopKey lw osWin = lw <> "@" <> osWin
+
+ccStopKeyLw :: Text -> Text
+ccStopKeyLw = T.takeWhile (/= '@')
+
+-- | How many OS windows of this leksah show leksah window @lw@ right now
+-- (have a control client for it): above one, they share its tmux windows,
+-- which are then sized to the smallest of them ('IDE.Web.TmuxCC.ccResizeWindow').
+localViewers :: Text -> IO Int
+localViewers lw = length . filter ((== lw) . ccStopKeyLw) . M.keys <$> readIORef ccStopRegistry
 
 runStop :: IO () -> IO ()
 runStop s = void . forkIO $ s `catch` \(_ :: SomeException) -> return ()

@@ -8,11 +8,15 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslCertificate
+import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -22,6 +26,7 @@ import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
+import java.security.MessageDigest
 
 // Leksah for Android: a remote client for the leksah IDE running on your Mac
 // (or Linux machine).
@@ -30,10 +35,12 @@ import android.widget.Toast
 // screen WebView pointed at it.  Nothing of the IDE runs on the phone.
 //
 // Pairing: on the machine running leksah, `leksah-cmd remote enable` makes a
-// token and prints a URL such as http://my-mac.local:3367/?leksah-token=….
-// Paste it into the dialog this app shows.  The app opens it on every launch;
-// leksah exchanges the token for a cookie and redirects to the IDE.  A
-// three-finger tap brings the dialog back (to reload or change server).
+// token and a self-signed certificate and prints a URL such as
+// https://my-mac.local:4367/?leksah-token=…&leksah-cert=….  Paste it into the
+// dialog this app shows.  The app opens it on every launch; leksah exchanges
+// the token for a cookie and redirects to the IDE.  The app accepts leksah's
+// certificate only if its SHA-256 fingerprint is the leksah-cert in the URL.
+// A three-finger tap brings the dialog back (to reload or change server).
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private val prefs by lazy { getSharedPreferences("leksah", Context.MODE_PRIVATE) }
@@ -49,6 +56,9 @@ class MainActivity : Activity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
+            // leksah's page sees "LeksahRemote/" and uses its narrow (phone)
+            // layout at any width, landscape included.
+            userAgentString = "$userAgentString LeksahRemote/${BuildConfig.VERSION_NAME}"
         }
         CookieManager.getInstance().setAcceptCookie(true)
         web.webViewClient = Client()
@@ -66,7 +76,9 @@ class MainActivity : Activity() {
             false
         }
 
-        val url = prefs.getString(KEY, null)
+        // (A URL saved by an older build, before remote access was HTTPS,
+        // doesn't parse: ask for a new one.)
+        val url = prefs.getString(KEY, null)?.let { parse(it) }
         if (url == null) askForServer(null) else web.loadUrl(url)
     }
 
@@ -89,7 +101,7 @@ class MainActivity : Activity() {
 
     private fun askForServer(problem: String?) {
         val field = EditText(this).apply {
-            hint = "http://my-mac.local:3367/?leksah-token=…"
+            hint = "https://my-mac.local:4367/?leksah-token=…&leksah-cert=…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(prefs.getString(KEY, ""))
         }
@@ -118,8 +130,8 @@ class MainActivity : Activity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val url = parse(field.text.toString())
                 if (url == null) {
-                    Toast.makeText(this, "That is not a leksah pairing URL: it needs a " +
-                        "host and a leksah-token.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "That is not a leksah pairing URL: it needs " +
+                        "https, a host, a leksah-token and a leksah-cert.", Toast.LENGTH_LONG).show()
                 } else {
                     prefs.edit().putString(KEY, url).apply()
                     dialog.dismiss()
@@ -143,6 +155,27 @@ class MainActivity : Activity() {
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {}
 
+        // leksah's certificate is self-signed, so the system can't vouch for
+        // it: go on exactly when it is the certificate the pairing URL names
+        // (by SHA-256 fingerprint) and the host is leksah's.  WebView then
+        // remembers the decision for that host and certificate, websocket
+        // included.
+        override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+            val paired = prefs.getString(KEY, null)?.let { Uri.parse(it) }
+            val pin = paired?.getQueryParameter("leksah-cert")?.lowercase()
+            val host = Uri.parse(error.url).host
+            val fp = fingerprint(error.certificate)
+            if (pin != null && fp == pin && host.equals(paired.host, ignoreCase = true)) {
+                handler.proceed()
+            } else {
+                handler.cancel()
+                showProblem("The leksah at $host is not the one this phone paired with: its " +
+                    "certificate is different. If you reset remote access (leksah-cmd remote " +
+                    "reset), pair again with the new URL; otherwise something on the network " +
+                    "may be pretending to be your computer.")
+            }
+        }
+
         override fun onReceivedHttpError(view: WebView, req: WebResourceRequest,
                                          resp: WebResourceResponse) {
             if (req.isForMainFrame && resp.statusCode == 403) {
@@ -154,25 +187,43 @@ class MainActivity : Activity() {
         override fun onReceivedError(view: WebView, req: WebResourceRequest,
                                      err: WebResourceError) {
             if (!req.isForMainFrame) return
-            val host = req.url.host
-            view.loadDataWithBaseURL(null, """
-                <html><body style="background:#1f1f21;color:#bbb;font-family:sans-serif;
-                  padding:15vh 8vw;text-align:center">
-                <p>Could not reach leksah at $host.</p><p>${err.description}</p>
-                <p>Is leksah running with remote access on, and is the phone on the same
-                network? Tap with three fingers to reload or change server.</p>
-                </body></html>""".trimIndent(), "text/html", "utf-8", null)
+            showProblem("Could not reach leksah at ${req.url.host}.\n\n${err.description}\n\n" +
+                "Is leksah running with remote access on, and is the phone on the same " +
+                "network?")
         }
+    }
+
+    private fun showProblem(text: String) {
+        val esc = text.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>")
+        web.loadDataWithBaseURL(null, """
+            <html><body style="background:#1f1f21;color:#bbb;font-family:sans-serif;
+              padding:15vh 8vw;text-align:center">
+            <p>$esc</p><p>Tap with three fingers to reload or change server.</p>
+            </body></html>""".trimIndent(), "text/html", "utf-8", null)
+    }
+
+    // SHA-256 of the certificate's DER bytes, lower-case hex.
+    private fun fingerprint(cert: SslCertificate): String? {
+        val der = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cert.x509Certificate?.encoded
+        } else {
+            SslCertificate.saveState(cert).getByteArray("x509-certificate")
+        } ?: return null
+        return MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
     }
 
     companion object {
         private const val KEY = "pairing-url"
 
+        // A URL leksah-cmd printed: https, a host, the token, and the SHA-256
+        // fingerprint of leksah's certificate.
         fun parse(text: String): String? {
             val uri = Uri.parse(text.trim())
-            if (uri.scheme !in listOf("http", "https") || uri.host.isNullOrEmpty()) return null
+            if (uri.scheme != "https" || uri.host.isNullOrEmpty()) return null
             val token = uri.getQueryParameter("leksah-token") ?: return null
-            return if (token.length >= 32) uri.toString() else null
+            val cert = uri.getQueryParameter("leksah-cert") ?: return null
+            val hex = cert.length == 64 && cert.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
+            return if (token.length >= 32 && hex) uri.toString() else null
         }
     }
 }

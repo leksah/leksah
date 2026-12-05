@@ -121,8 +121,7 @@ import qualified Network.Wai as W
 import Network.Wai.Application.Static
        (defaultWebAppSettings, staticApp)
 import Network.Wai.Handler.Warp
-       (defaultSettings, setTimeout, setPort, setHost, runSettings,
-        runSettingsSocket, Settings)
+       (defaultSettings, setTimeout, runSettingsSocket)
 import Network.WebSockets (defaultConnectionOptions)
 
 import Criterion.Measurement (initializeTime)
@@ -147,7 +146,7 @@ import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
 import IDE.Web.WarpJSaddle (jsaddleOrWatched)
-import IDE.Web.RemoteAccess (remoteAccessEnabled, remoteGate)
+import IDE.Web.RemoteAccess (localGate, serveLeksah)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
 import GHCJS.DOM.Debug (addDebugMenu)
@@ -233,8 +232,8 @@ import IDE.Web.OpenWorkspace
         openWorkspaceToken)
 import IDE.Web.Theme (themeVarsCss, paletteCss, contrastCss, bgColor, fgColor)
 import IDE.Web.WindowBridge
-       (WindowBridge(..), registerWindowBridge, startWindowBridgeDrains,
-        setFocusedLeaf)
+       (WindowBridge(..), registerWindowBridge, unregisterWindowBridge,
+        startWindowBridgeDrains, setFocusedLeaf)
 import IDE.Web.ScreenshotRequest (requestScreenshotRegion)
 import IDE.Web.RegionCapture
        (screenCaptureAllowed, grabRegionToTarget, grabRegionToFile,
@@ -295,7 +294,7 @@ import IDE.Web.TerminalInput
        (setActiveTerminal, setActiveConvertible, setActiveViewSplit,
         setActiveSplitWindow,
         selectSplitActiveTerminal, focusTerminalPane, dispatchTmuxPrefix,
-        getActiveTerminal, stopCCFor)
+        getActiveTerminal, stopCCFor, stopCCForTab)
 import IDE.Web.SnapRequest (SnapReq(..))
 import IDE.Web.TmuxServer
        (TmuxServer(..), serverOfTabKey, rawTmuxId, qualifyTmuxId, tmuxOutOn, tmuxCmdOn,
@@ -354,6 +353,7 @@ import IDE.Web.Widget.PathField (pathFieldKeysJs)
 import IDE.Web.ProjectRecents
        (addRecentEntry, emptyProjectRecents, setProjectRecents)
 import IDE.Web.Widget.AddServer (addServerDialog)
+import IDE.Web.Widget.PairPhone (pairPhoneDialog)
 import IDE.Web.Widget.RemoteSettings (remoteSettingsDialog)
 import IDE.Web.Widget.Flipper (flipperCss, flipperWidget, overlayKeysJs)
 import IDE.Web.Widget.AIPicker (aiPickerCss, aiChoiceLabel, aiPickerKeysJs)
@@ -1343,7 +1343,7 @@ newIDE showMenubar macTitlebar developLeksah runJs = do
                             -- Clamped on the way IN as well as on the way out,
                             -- so a hand-edited or corrupt session file can't
                             -- restore a window at an unusable size.
-                            (clampZoom (fromMaybe 100 (wwsZoom w))))
+                            (clampZoom (fromMaybe 100 (wwsZoom w))) False)
               | (i, w) <- zip [0 ..] wwsList ]
             nWins    = length wwsList
         metaLog $ "boot: session + leksah windows read (" <> show nWins <> " window(s))"
@@ -1393,8 +1393,7 @@ splitFrontendMain = do
   IO.hPutStrLn IO.stderr $
     "leksah split-frontend backend on http://127.0.0.1:" <> show leksahPort
     <> "/ (site root " <> site <> ")"
-  settings <- serverSettings leksahPort
-  runSettings settings . remoteGate =<<
+  serveLeksah leksahPort =<<
     jsaddleOr defaultConnectionOptions
               (bridgeBackendMain >> syncPoint)
               (\req sendResponse ->
@@ -1453,7 +1452,7 @@ defaultWebWindow :: WebWindow
 defaultWebWindow = WebWindow
   { _wwWide0 = [], _wwActive = Nothing
   , _wwTall = TallShow, _wwWide1 = TallShow, _wwFrame = Nothing
-  , _wwZoom = 100 }
+  , _wwZoom = 100, _wwRemote = False }
 
 -- | Allocate a fresh 'WindowId', seed a default 'WebWindow' for it, and make it
 -- the active window if none is yet.  A cell write, so any already-open window
@@ -1497,6 +1496,37 @@ mintNewWindow app = do
 freshWindowsRef :: IORef (S.Set WindowId)
 freshWindowsRef = unsafePerformIO (newIORef S.empty)
 
+-- | A window for a page on another machine (a phone, over the HTTPS
+-- remote-access port).  Never the Mac's window 0: a phone given window 0
+-- would share it with the Mac (one active tab, one tmux control client
+-- between them, each replacing the other's), and a terminal it opens could
+-- never be SHARED, since sharing is between windows.  It starts at 100%
+-- zoom whatever the Mac's window uses, and as the key window, since the
+-- user is touching it.
+mintRemoteWindow :: App -> IO WindowId
+mintRemoteWindow app = do
+  wid <- mintWindowId app
+  modifyCell (appUi app) $ \ui ->
+    ui & webWindows %~ M.adjust (\ww -> ww { _wwZoom = 100, _wwRemote = True }) wid
+       & activeWindow ?~ wid
+  return wid
+
+-- | A remote window's connection has gone: forget the window.  Its tabs are
+-- not merged anywhere; a terminal that only the phone showed is put back on
+-- a remaining window by 'syncLwTabs' (its tmux session lives on), and one
+-- the Mac shared simply stays where it is.
+dropRemoteWindow :: App -> WindowId -> IO ()
+dropRemoteWindow app wid = do
+  unregisterWindowBridge wid
+  modifyCell (appUi app) $ \ui ->
+    let rest = M.delete wid (ui ^. webWindows)
+    in if M.null rest then ui else syncLwTabs $
+         ui & webWindows .~ rest
+            & activeWindow %~ (\a -> if a == Just wid
+                                       then listToMaybe [ w | (w, ww) <- M.toList rest, not (_wwRemote ww) ]
+                                              <|> listToMaybe (M.keys rest)
+                                       else a)
+
 -- | Adopt a 'WindowId' the native side already created, ensuring its 'WebWindow'
 -- exists (idempotent: keeps any entry the native seed already inserted).
 adoptWindowId :: WindowId -> App -> IO ()
@@ -1507,7 +1537,7 @@ adoptWindowId wid app = modifyCell (appUi app) $ \ui ->
 -- | The wide0 (editor/terminal) state a window has before it is seeded — used
 -- only as a 'M.findWithDefault' fallback (every live window is seeded first).
 emptyWebWindow :: WebWindow
-emptyWebWindow = WebWindow [] Nothing TallShow TallShow Nothing 100
+emptyWebWindow = WebWindow [] Nothing TallShow TallShow Nothing 100 False
 
 -- | Move wide0 tab @k@ into window @w@ as its new MRU-front active tab, removing
 -- it from whichever window currently owns it.  This is how "open from the shared
@@ -1520,6 +1550,16 @@ moveTabTo w k = M.mapWithKey $ \wid' ww ->
     else let w0' = filter (/= k) (_wwWide0 ww)
          in ww { _wwWide0 = w0'
                , _wwActive = if _wwActive ww == Just k then listToMaybe w0' else _wwActive ww }
+
+-- | Show wide0 tab @k@ in window @w@ as well, as its new MRU-front active tab,
+-- leaving it in whichever windows already show it: a SHARED tab.  An agent
+-- card clicked on the phone for an agent the Mac shows gets this, not
+-- 'moveTabTo' — both screens show the same terminal (one tmux window, with a
+-- control client per OS window, sized to the smaller view: see
+-- 'IDE.Web.TmuxCC.ccResizeWindow').  Only for terminal tabs.
+shareTabTo :: WindowId -> TabKey -> Map WindowId WebWindow -> Map WindowId WebWindow
+shareTabTo w k = M.adjust
+  (\ww -> ww { _wwWide0 = k : filter (/= k) (_wwWide0 ww), _wwActive = Just k }) w
 
 -- | Float an already-owned wide0 tab to the MRU-front of window @w@ and make it
 -- active.  No-op if @w@ doesn't own @k@ (so activating a side/bottom tab is safe).
@@ -1539,7 +1579,10 @@ closeWide0 w ks = M.adjust
                               then listToMaybe w0' else _wwActive ww }) w
 
 -- | The user's pick from the ⌘W terminal pane close menu.
-data TermCloseChoice = TCKill | TCHide | TCMove | TCCancel deriving Eq
+-- (TCUnshare: only offered for a tab another OS window shows too — it takes
+-- the tab off THIS window and leaves the terminal, and the other window's
+-- view of it, alone.)
+data TermCloseChoice = TCKill | TCHide | TCMove | TCUnshare | TCCancel deriving Eq
 
 -- | Each OS window gets its own vivid, stable hue derived from its id (golden-ish
 -- step for good separation).  Used for the flipper border and the per-entry
@@ -1673,7 +1716,8 @@ popOutSrcJson lws tree fi = case fi of
 
 -- | The narrow-mode hook (see 'narrowCss' in "IDE.Web.Layout"): keeps the
 -- html.leksah-narrow class in step with the window width (below
--- 'narrowBreakpoint' CSS px, or when window.__leksahForceNarrow is set) and
+-- 'narrowBreakpoint' CSS px, when window.__leksahForceNarrow is set, or in the
+-- Leksah iOS/Android apps, whose user agent says @LeksahRemote/@) and
 -- reports it through window.leksahNarrowChanged; in narrow mode a tap outside
 -- the open flipper or ☰ menu closes it.
 narrowModeJs :: Text
@@ -1684,7 +1728,8 @@ narrowModeJs = T.unlines
   , "  var mq = window.matchMedia('(max-width: " <> T.pack (show narrowBreakpoint) <> "px)');"
   , "  var root = document.documentElement;"
   , "  window.leksahApplyNarrow = function(){"
-  , "    var on = mq.matches || !!window.__leksahForceNarrow;"
+  , "    var on = mq.matches || !!window.__leksahForceNarrow"
+  , "      || /\\bLeksahRemote\\//.test(navigator.userAgent);"
   , "    root.classList.toggle('leksah-narrow', on);"
   , "    if (!on) root.classList.remove('narrow-menu-open');"
   -- Told to Haskell on a LATER tick, never synchronously: this first runs
@@ -1806,7 +1851,16 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- Resolve this connection's window identity: adopt the id the native side
   -- pre-created (restore / New Window), or mint one (the first wkwebview window
   -- and every leksah-warp browser connection).
-  wid <- liftIO $ maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+#if defined(ghcjs_HOST_OS)
+  let remote = False
+#else
+  -- Only the remote-access listener is HTTPS (the loopback port is plain
+  -- HTTP, and native windows are not served over the network at all).
+  remote <- (== ("https:" :: Text)) <$> (valToText =<< eval ("location.protocol" :: Text))
+#endif
+  wid <- liftIO $ if remote
+    then mintRemoteWindow app
+    else maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
   -- Tag this context with its window id, so tooling (leksah-cmd js eval, which
   -- broadcasts to every context) can tell the windows apart.
   _ <- eval ("window.leksahWindowId = " <> T.pack (show (case wid of WindowId n -> n)))
@@ -2072,6 +2126,8 @@ jsMain showMenubar macTitlebar mbWid app = do
       -- …until it closes: process-wide JS must not keep evaluating into a
       -- page that is gone.
       liftIO $ onCurrentScopeClose unregister
+      -- A phone's window goes with its connection ('dropRemoteWindow').
+      when remote . liftIO . onCurrentScopeClose $ dropRemoteWindow app wid
       wlog wid "network attached"
       pb <- getPostBuild
       -- Leave the start-up state (commands gate on it).
@@ -2144,6 +2200,10 @@ indexHtml = BS.unlines
     [ "<!DOCTYPE html>"
     , "<html>"
     , "<head>"
+    , "<meta charset=\"utf-8\">"
+    -- A phone (the Leksah iOS/Android apps) lays out a page with no viewport
+    -- 980 px wide, so narrow mode never came on.  Desktops ignore it.
+    , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no\">"
     , "<title>JSaddle</title>"
     , "</head>"
     , "<body>"
@@ -2273,18 +2333,6 @@ capped fs
     (kept, dropped) = splitAt enumFileLimit fs
 
 #if !defined(ghcjs_HOST_OS)
--- | The Warp settings for leksah's UI server on port @p@: loopback only,
--- unless remote access is on ("IDE.Web.RemoteAccess"), when it listens on
--- every IPv4 interface and 'remoteGate' asks other machines for the token.
-serverSettings :: Int -> IO Settings
-serverSettings p = do
-  remote <- remoteAccessEnabled
-  when remote $ IO.hPutStrLn IO.stderr $
-    "LEK remote access is on: the UI server on port " <> show p
-    <> " accepts other machines that have the token"
-  return $ setHost (if remote then "*4" else "127.0.0.1")
-         $ setPort p (setTimeout 3600 defaultSettings)
-
 startJSaddle :: Int -> (ByteString -> ByteString -> JSM () -> IO ()) -> JSM () -> IO ()
 startJSaddle p runJs jsm = do
   dataDir <- getDataDir
@@ -2294,20 +2342,20 @@ startJSaddle p runJs jsm = do
   -- wouldn't report the chosen port back).
   (actualPort, runServer) <-
     if p > 0
-      then do
-        settings <- serverSettings p
-        return (p, runSettings settings . remoteGate)
+      then return (p, serveLeksah p)
       else do
         s <- socket AF_INET Stream defaultProtocol
         setSocketOption s ReuseAddr 1
         bind s (SockAddrInet 0 (tupleToHostAddress (127,0,0,1)))
         listen s 1024
         pn <- socketPort s
-        return (fromIntegral pn, runSettingsSocket (setTimeout 3600 defaultSettings) s . remoteGate)
+        return (fromIntegral pn, runSettingsSocket (setTimeout 3600 defaultSettings) s . localGate)
   -- ghci mode: killing the warp thread closes the listener (warp brackets the
   -- bind), so a fresh :main after :reload can rebind it.
+  -- Watched ('IDE.Web.WarpJSaddle'): a phone on the remote-access port is a
+  -- browser connection, and its window must retire when it goes.
   warpTid <- forkIO $ runServer =<<
-    jsaddleOr defaultConnectionOptions
+    jsaddleOrWatched defaultConnectionOptions
               (addDebugMenu >> jsm >> syncPoint)
               (\req sendResponse ->
         case (W.requestMethod req, W.pathInfo req) of
@@ -2351,9 +2399,8 @@ startJSaddle p runJs jsm = do
 debugJSaddle :: Int -> JSM () -> IO ()
 debugJSaddle p f = do
   dataDir <- getDataDir
-  settings <- serverSettings p
   debugWrapper $ \withRefresh registerContext ->
-    runSettings settings . remoteGate =<<
+    serveLeksah p =<<
       -- (leksah's jsaddleOr: a browser that reloads or closes retires its
       -- window instead of wedging every other — "IDE.Web.WarpJSaddle")
       jsaddleOrWatched defaultConnectionOptions
@@ -6546,6 +6593,22 @@ main showMenubar macTitlebar wid ctx = mdo
   -- which is the macOS "main window" convention and what we want: the mark
   -- comes back on the window you left it in.
   windowKeyD <- holdUniqDyn ((== Just wid) . _activeWindow <$> ide)
+  -- A page with no native window behind it (a phone, a browser tab) never
+  -- hears from MacMenu/GtkApp that it became key, so it claims key itself when
+  -- the user touches or focuses it.  Without this, requests routed to the key
+  -- window (an agent card's bring/share, the keymap bridge) would be served by
+  -- the Mac's window even though the tap came from the phone.  Native windows
+  -- get the same claim; it agrees with what the native side sets.
+  (pageTouchedE, firePageTouched) <- newTriggerEvent
+  liftJSM $ do
+    w <- jsg ("window" :: Text)
+    void $ w ^. jss ("leksahPageTouched" :: Text)
+      (fun $ \_ _ _ -> liftIO (firePageTouched ()))
+    void $ eval ("if (!window.__leksahTouchHook) { window.__leksahTouchHook = true;"
+      <> " var t = function(){ window.leksahPageTouched && window.leksahPageTouched(); };"
+      <> " window.addEventListener('pointerdown', t, true);"
+      <> " window.addEventListener('focus', t); }" :: Text)
+  let claimKeyE = gate (not <$> current windowKeyD) pageTouchedE
   let menuClass = if showMenubar then "" else " no-menubar"
       titlebarClass = if macTitlebar then " mac-titlebar" else ""
       tallClass TallShow     = ""
@@ -7462,16 +7525,30 @@ main showMenubar macTitlebar wid ctx = mdo
           [ w | Just k <- [termTabKey lws key]
               , (w, ww) <- M.toList wws, k `elem` _wwWide0 ww ]
         -- A "bring here" request ('requestBringTerm': an agent-card click)
-        -- is the exception: the key window — the one clicked in — serves it,
-        -- so the tab moves over to it.
-        termRequestE = attachWithMaybe
+        -- is the exception: the key window — the one clicked in — serves it.
+        termRequestBE = attachWithMaybe
           (\(wws, lws, iAmKey) (bring, key) -> case tabOwner wws lws key of
-              _ | bring  -> if iAmKey       then Just key else Nothing
-              Just owner -> if owner == wid then Just key else Nothing
-              Nothing    -> if iAmKey       then Just key else Nothing)
+              _ | bring  -> if iAmKey       then Just (bring, key) else Nothing
+              Just owner -> if owner == wid then Just (bring, key) else Nothing
+              Nothing    -> if iAmKey       then Just (bring, key) else Nothing)
           ((,,) <$> current webWindowsD <*> current leksahWindowsD'
                 <*> current windowKeyD)
           termRequestE0
+        termRequestE = snd <$> termRequestBE
+        -- …and a "bring here" for a terminal another window already shows is
+        -- SHARED with it ('shareTabTo'), not moved: tap an agent on the phone
+        -- and the Mac keeps showing it too, both views of one terminal.
+        sharedTabOf wws lws (bring, key) = do
+          guard bring
+          k@(LeksahWinKey _) <- termTabKey lws key
+          guard (or [ k `elem` _wwWide0 ww | (w, ww) <- M.toList wws, w /= wid ])
+          Just k
+        termShareE = attachWithMaybe (\(wws, lws) r -> sharedTabOf wws lws r)
+          ((,) <$> current webWindowsD <*> current leksahWindowsD') termRequestBE
+        -- (every other request opens the tab here the usual way: 'moveTabTo')
+        termOpenE = attachWithMaybe
+          (\(wws, lws) r -> maybe (Just (snd r)) (const Nothing) (sharedTabOf wws lws r))
+          ((,) <$> current webWindowsD <*> current leksahWindowsD') termRequestBE
     -- Serving one while we are NOT the key window means the tab the user asked
     -- for lives over here: come forward, or "bring up" would be invisible.
     -- (Same move the cross-window flip makes for the window it selects into.)
@@ -10427,11 +10504,22 @@ main showMenubar macTitlebar wid ctx = mdo
           -- be killed — hiding relies on the local reconcile's hidden list.
           -- (the same for a remote pane: its hide goes in the same hidden
           -- list, honoured by its host's reconcile)
-          let opts | multi     = [ (TCHide,   "Hide Window")
+          -- A tab another OS window shows too (shared: 'shareTabTo') can just
+          -- be closed HERE, first and the default: the terminal stays, and so
+          -- does the other window's view of it.
+          wins <- sample (current webWindowsD)
+          mine <- sample (current myWinD)
+          let shared = case _wwActive mine of
+                Just k@(LeksahWinKey _) ->
+                  or [ k `elem` _wwWide0 ww | (w, ww) <- M.toList wins, w /= wid ]
+                _ -> False
+              here = [ (TCUnshare, "Close Here (it stays on the other screen)") | shared ]
+              opts | multi     = here <>
+                                 [ (TCHide,   "Hide Window")
                                  , (TCKill,   "Kill Pane")
                                  , (TCMove,   "Move Pane to Hidden Window")
                                  , (TCCancel, "Cancel Close") ]
-                   | otherwise = [ (TCHide, "Hide"), (TCKill, "Kill"), (TCCancel, "Cancel Close") ]
+                   | otherwise = here <> [ (TCHide, "Hide"), (TCKill, "Kill"), (TCCancel, "Cancel Close") ]
               nOpt = length opts
           pb <- getPostBuild
           rec
@@ -10475,6 +10563,16 @@ main showMenubar macTitlebar wid ctx = mdo
         termHideE = fmapMaybe (\(ch,s,p) -> if ch == TCHide then Just (s, p)  else Nothing) menuChoiceE
 
         termMoveE = fmapMaybe (\(ch,s,p) -> if ch == TCMove then Just (s, p)  else Nothing) menuChoiceE
+        -- Close Here: this window's (shared) tab goes; the terminal stays.
+        unshareTabE = fmapMaybe id . tag (_wwActive <$> current myWinD) $
+                        ffilter (\(ch, _, _) -> ch == TCUnshare) menuChoiceE
+    -- …and this window's control client for it with it (reflex gives the
+    -- widget no destructor): its size leaves the shared window, which is
+    -- refitted to the other view.
+    performEvent_ $ ffor unshareTabE $ \case
+        LeksahWinKey lw -> let WindowId n = wid in
+          liftIO . void . forkIO $ stopCCForTab lw ("w" <> T.pack (show n))
+        _ -> return ()
     -- Kill: just kill the pane (it vanishes from the live tree → flipper/tabs).
     -- (A remote pane's host tree is re-polled at once, so its windows follow.)
     performEvent_ $ ffor termKillE $ \p -> liftIO . void . forkIO $ do
@@ -10593,6 +10691,14 @@ main showMenubar macTitlebar wid ctx = mdo
     addServerCloseE <- switchHold never =<< dyn (ffor addServerOpenD $ \case
         False -> return never
         True  -> addServerDialog)
+    -- Workspace ▸ Pair a Phone…: the phone app's pairing QR code, behind a
+    -- warning ("IDE.Web.Widget.PairPhone").  Same bridge pattern.
+    (pairPhoneReqE, firePairPhoneReq) <- newTriggerEvent
+    pairPhoneOpenD <- holdDyn False $ leftmost
+        [ True <$ pairPhoneReqE, False <$ pairPhoneCloseE ]
+    pairPhoneCloseE <- switchHold never =<< dyn (ffor pairPhoneOpenD $ \case
+        False -> return never
+        True  -> pairPhoneDialog)
     -- Project ▸ Remote Settings…: the context-menu item drops the project's
     -- 'ProjectKey' on the RemoteSettingsRequest bridge (drained here); a token
     -- opens the per-project prefix editor for that project, and the dialog
@@ -10636,7 +10742,7 @@ main showMenubar macTitlebar wid ctx = mdo
                       mlw)
               lwsB newTermE
           , attachWith openInWide0 lwsB editTermSidE
-          , attachWith openInWide0 lwsB termRequestE
+          , attachWith openInWide0 lwsB termOpenE
           , attachWith openInWide0 lwsB remoteOpenKeyE
           , (\k -> TerminalKey k =: ("wide0", Just ())) <$> remoteFailE
           , attachWith (\(lws, tree) (s, mw) -> openOwnerWide0 lws tree s mw)
@@ -10960,6 +11066,7 @@ main showMenubar macTitlebar wid ctx = mdo
       , wbPickedPath = firePickedPath
       , wbNewWorktree = fireNewWtReq
       , wbAddServer = fireAddServerReq ()
+      , wbPairPhone = firePairPhoneReq ()
       , wbRemoteSettings = fireRemoteSettingsReq
       }
     -- Toolbar/menu Find toggles the bar; Cmd+F (keymap) always shows + focuses it.
@@ -11258,7 +11365,7 @@ main showMenubar macTitlebar wid ctx = mdo
           WebSession 6
             [ WebWindowSession (filter notPrefs (_wwWide0 ww)) (_wwActive ww)
                                (_wwTall ww) (_wwWide1 ww) (Just (_wwZoom ww))
-            | (_, ww) <- M.toList wins ]
+            | (_, ww) <- M.toList wins, not (_wwRemote ww) ]
             (M.toList (M.filterWithKey (\a k -> a /= "wide0" && notPrefs k) vis))
             (Just recF)
             -- v6: SESSIONLESS leksah windows (pure native views) persist
@@ -11519,6 +11626,7 @@ main showMenubar macTitlebar wid ctx = mdo
       <> ((^.. traverse . _ProjectCommand . commandAction . _Just) <$> workspaceE)
       <> ((^.. traverse . _ProjectPackageEvents . traverse . _PackageCommand . commandAction . _Just) <$> workspaceE)
       <> ([triggerBackgroundBuild] <$ editorE)
+      <> ([overUi (activeWindow ?~ wid)] <$ claimKeyE)
       -- Native view-leaf editors aren't in the tab fan above; their changes
       -- trigger the background build the same way.
       <> ([triggerBackgroundBuild] <$ layoutEditorChangedE)
@@ -11564,6 +11672,10 @@ main showMenubar macTitlebar wid ctx = mdo
       <> ((\m -> [overUi (\i -> i & webWindows %~ \wins ->
                     foldl' (\ws k -> moveTabTo wid (topKey i k) ws) wins (M.keys m))]) <$> openTabsE)
       <> ((\ks -> [overUi (webWindows %~ closeWide0 wid ks)]) <$> closeTabsE)
+      -- A shared terminal: opened here as well as where it is ('termShareE'),
+      -- and closed here only ('unshareTabE').
+      <> ((\k -> [overUi (webWindows %~ shareTabTo wid k)]) <$> termShareE)
+      <> ((\k -> [overUi (webWindows %~ closeWide0 wid [k])]) <$> unshareTabE)
       -- A closed tab of a window on a REMOTE session takes the window with it:
       -- nothing else would (the local reconcile never touches it, and its
       -- session lives on), and 'syncLwTabs' would put the tab straight back.

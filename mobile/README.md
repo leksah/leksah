@@ -13,53 +13,119 @@ agents all stay on the computer.
 
 ## Turning on remote access
 
-By default leksah's UI server listens on the loopback interface only, so
-nothing else on the network can reach it. To let the apps in, run this on the
-computer running leksah:
+leksah's UI server is plain HTTP on the loopback interface, and nothing else
+on the network can reach it. On the computer running leksah, run:
 
 ```
 leksah-cmd remote enable
 leksah-cmd restart
 ```
 
-`enable` writes a random token to `~/.leksah-0.17/remote-access-token`
-(readable by you only) and prints pairing URLs such as:
+`enable` writes two things to `~/.leksah-0.17/`, readable by you only:
+- a random token, in `remote-access-token`;
+- a self-signed certificate and its key, in `remote-tls/`.
+
+It then prints pairing URLs such as:
 
 ```
-http://my-mac.local:3367/?leksah-token=…
-http://192.168.1.20:3367/?leksah-token=…
+https://my-mac.local:4367/?leksah-token=…&leksah-cert=…
+https://192.168.1.20:4367/?leksah-token=…&leksah-cert=…
 ```
 
-The restart makes leksah listen on every interface. From then on, a request
-from another machine is refused unless it carries the token.
+After the restart, leksah also listens for HTTPS on every interface. The port
+is leksah's own plus 1000, so 4367 for the default 3367.
 
-- **The pairing step:** the first request carries the token in the URL. leksah
-  answers with a redirect that sets an HttpOnly cookie.
-- **Later requests:** the cookie is checked on every request, including the
-  websocket.
-- **Turning it off:** `leksah-cmd remote disable` deletes the token. Remote
-  clients are refused at once, and after a restart leksah listens on loopback
-  only again.
+Every request on the HTTPS port must carry the token:
+- **Pairing:** the first request carries it in the URL. leksah answers with a
+  redirect that sets a cookie that is Secure, HttpOnly and SameSite=Strict.
+- **Later requests:** the cookie is checked on every request, the websocket
+  included.
 
-`leksah-cmd remote url` prints the URLs again, and `leksah-cmd remote status`
-says whether remote access is on.
+The certificate is pinned:
+- **`leksah-cert`** is the SHA-256 fingerprint of leksah's certificate.
+- **Each app** accepts that certificate and no other for the server. The
+  connection is encrypted, and the phone knows it is talking to your leksah,
+  even on a network you don't trust.
+- **Browsers** don't know the fingerprint. One on another machine would warn
+  about the certificate, so use the apps.
 
-The connection is plain HTTP, so anyone who can watch the network between the
-phone and the computer can see the token. Use remote access on a network you
-trust.
+Other commands:
+- **`leksah-cmd remote url`:** prints the URLs again.
+- **`leksah-cmd remote status`:** says whether remote access is on.
+- **`leksah-cmd remote disable`:** deletes the token. Remote clients are
+  refused at once, and after a restart the HTTPS port closes.
+- **`leksah-cmd remote reset`:** makes a new token and certificate. Every
+  paired phone is turned away until it pairs again.
+
+The loopback port has its own checks. Being on the same machine is not enough,
+because a web page open in a local browser can make the browser send requests
+to `127.0.0.1`. So leksah also refuses:
+- a `Host` that isn't a loopback name (DNS rebinding);
+- an `Origin` that isn't leksah's own (another site opening its websocket).
 
 ## Pairing a phone
 
-Open the app and paste one of the pairing URLs into it. On an iPhone,
-Universal Clipboard carries a URL copied on the Mac to the phone. The `.local`
-name keeps working when the computer's address changes. The phone must be on
-the same network as the computer.
+In leksah on the Mac, choose **Workspace ▸ Pair a Phone…**. Then either point
+the iPhone's Camera at the code and tap **Open in Leksah**, or tap **Scan QR
+Code** in the app.
+
+The QR code doesn't hold leksah's key. It holds a **one-time pairing code**:
+- **Trading it:** the app sends the code to
+  `https://HOST:4367/leksah-pair`, over a connection pinned to the
+  certificate fingerprint that is also in the QR code. leksah answers with
+  the remote-access token, and the app keeps the token in the Keychain.
+- **Once only:** a code works once. It stops working when the dialog closes,
+  after two minutes at most. A photo of the code, or a copy kept by another
+  app, is useless after that.
+- **Not a web link:** the code's scheme is `org.leksah.remote:`, so the
+  Camera app offers it to the Leksah app and never opens it in Safari.
+  Nothing is sent in the clear: the app turns it into an `https` request.
+
+Whoever scans the code first, within those two minutes, gets into leksah,
+terminals included. So the dialog is careful too:
+- **A warning first:** the dialog explains the risk, and shows the code only
+  after you tick "Nobody else can see my screen".
+- **Never stored:** the code is drawn in memory as an inline SVG. It is never a
+  file or on the clipboard, it can't be dragged or saved with a long press,
+  and its text isn't shown.
+- **If the key leaks:** `leksah-cmd remote reset` makes a new key and unpairs
+  every phone.
+
+If the computer has several addresses, the dialog lets you choose: the
+`.local` name follows the Mac when its address changes, and an IP address
+works where mDNS doesn't.
+
+You can paste the URL instead:
+1. Copy it on the Mac: `leksah-cmd remote url | head -1 | pbcopy`.
+2. In the app, tap **Paste**, then **Connect**. On an iPhone, Universal
+   Clipboard carries the URL across. The Android app has only Paste for now. The `.local` name keeps working when the
+computer's address changes. The phone must be on the same network as the
+computer.
 
 - **Where the URL is kept:** the iOS app keeps it in the Keychain, the Android
   app in its private preferences.
 - **Each launch:** the app opens the URL, and leksah sets the cookie again.
 - **The menu:** a three-finger tap brings up a menu to reload the page or
   change the server.
+- **Narrow mode:** the apps add `LeksahRemote/` to their user agent. leksah
+  then uses its narrow layout at any width, one pane at a time with the pane
+  flipper and the ☰ menu, in landscape too.
+
+## Sharing a terminal with the Mac
+
+Tap an agent's card, or any terminal, that is already open on the Mac. The
+phone joins the same tmux window; it doesn't start a new one. Both screens
+show the same terminal, and typing on either goes to it.
+
+- **Size:** while the phone shows the terminal, the terminal is sized for
+  the phone on both screens, so nothing is cut off on either. The Mac's
+  window shows it smaller until the phone leaves.
+- **Leaving:** on the phone, ⌘W (or the ☰ menu's Close) offers **Close Here
+  (it stays on the other screen)**. The Mac's terminal gets its full size
+  back. Closing the app has the same effect, and so does losing the
+  network, once leksah sees the connection has gone.
+- **A single tap is enough:** agent cards and the pane flipper respond to a
+  tap. There is no double tap.
 
 On first launch, iOS asks for permission to find devices on the local
 network. Allow it, or the app cannot reach the Mac.
@@ -83,11 +149,14 @@ Optional variables:
 - **`LEKSAH_IOS_BUNDLE_ID`:** the bundle id (default `org.leksah.remote`). A
   bundle id belongs to one team, so you may need your own.
 - **`LEKSAH_PAIRING_URL`:** builds a pairing URL into the app, so it connects
-  without asking. The token is then inside the app bundle, so keep such builds
-  to your own devices.
+  without asking. The token is then inside the app bundle, and in `build/` on
+  the Mac. Pairing with Paste is better; keep such builds to your own devices.
 - **`DEVICE`:** the device to install on, when more than one is connected.
   Give it after `--install`, as a name or an identifier from
   `xcrun devicectl list devices`.
+
+`--install` finds the one iPhone or iPad that is connected by cable or paired
+over the network.
 
 `build.sh` generates `Leksah.xcodeproj` from `project.yml`. The project is not
 committed. You can open it in Xcode after a build.
@@ -117,8 +186,7 @@ Both apps' icons come from `leksah/osx/leksah-macapp.icns`:
 
 ## Limits
 
-- **Layout:** leksah's UI is laid out for a desktop. It is usable on a phone in
-  landscape, and better on an iPad. A phone layout is future work.
 - **Handoff:** with `LEKSAH_HANDOFF=1`, the successor instance serves on an
-  ephemeral loopback port. Remote clients reach leksah only through the fixed
-  port, after a normal restart.
+  ephemeral loopback port, with no HTTPS listener. Remote clients reach leksah
+  only after a normal restart.
+- **Android** has been built but not yet tried on a device.

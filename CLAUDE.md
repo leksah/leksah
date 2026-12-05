@@ -295,13 +295,44 @@
 ## Web UI architecture (leksah/src/IDE/Web, the leksah library)
 - Front ends share code: `leksah-warp` (browser at http://127.0.0.1:3367/),
   `leksah-wkwebview` (macOS), `leksah-webkitgtk`.
-- **The UI server listens on loopback only** unless remote access is on
-  (`leksah-cmd remote enable` writes `~/.leksah-0.17/remote-access-token`).
-  Then it listens on every interface and `IDE.Web.RemoteAccess.remoteGate`
-  refuses other machines without the token. Every Warp server leksah starts
-  goes through `serverSettings` + `remoteGate` (`IDE.Web.Main`); keep it that
-  way: a page from that server can drive the whole IDE. The iOS/Android
-  remote clients in `mobile/` use this (see `mobile/README.md`).
+- **Every Warp server leksah starts goes through `IDE.Web.RemoteAccess`**
+  (`serveLeksah`, or `localGate` on a socket leksah binds itself); keep it
+  that way, because a page from that server can drive the whole IDE.
+  - The UI port is plain HTTP on 127.0.0.1 only. `localGate` also requires a
+    loopback `Host` (against DNS rebinding) and refuses any `Origin` but its
+    own (against other sites in a local browser opening the jsaddle
+    websocket).
+  - Remote access (`leksah-cmd remote enable`, which writes
+    `~/.leksah-0.17/remote-access-token` and `remote-tls/`) adds an HTTPS
+    listener on port + 1000 (4367). It is token-gated by `remoteGate`, and
+    its certificate is self-signed.
+  - The iOS/Android apps in `mobile/` pin the certificate's fingerprint from
+    the pairing URL. Their `LeksahRemote/` user agent turns on narrow mode.
+    See `mobile/README.md`.
+  - The pairing QR code (Workspace ▸ Pair a Phone…, `Widget/PairPhone.hs`)
+    holds a one-time code (`org.leksah.remote://…?leksah-pair=`), never the
+    token. The app trades it at `POST /leksah-pair` (`remoteGate`) over the
+    pinned connection. Codes live in memory, work once, and are revoked when
+    the dialog closes (2 minutes at most). The QR is drawn as an inline SVG
+    only after a risk acknowledgement. Never write it to a file, the
+    clipboard or another app, and never show its text.
+  - A page served on the HTTPS port gets its own window (`mintRemoteWindow`,
+    `_wwRemote`), never the Mac's window 0. It is left out of the session
+    file and dropped when its connection goes. The native app's warp server
+    uses `jsaddleOrWatched` so that it notices.
+- **A terminal tab can be in several OS windows at once** (a phone and the
+  Mac). Bringing a `LeksahWinKey` that another window already shows adds it
+  to this window (`shareTabTo`) instead of moving it. Each window runs its
+  own tmux control client, keyed `lw@wN` in `TerminalInput`'s stop registry,
+  so one window's clients are never reaped by another's. ⌘W offers "Close
+  Here" for a shared tab (`TCUnshare`).
+  - A shared tmux window is sized to the smallest viewer: each client
+    records `@leksah_size_*` = "WxH SESSION CLIENT", and
+    `~/.leksah/fit-window.sh` (`fitWindowScript`) drops entries whose client
+    is gone.
+  - Requests routed to the key window (bring, the keymap bridge) need a
+    page with no native window to claim key itself. Main.hs does this on
+    `pointerdown`/`focus` (`leksahPageTouched`).
 - **Do NOT set the WKWebView `uiDelegate`** — jsaddle-wkwebview uses it for its
   synchronous JS↔Haskell bridge. Overriding it silently breaks jsaddle, so the
   DOM/CSS never build (toolbar renders vertical, app unusable).
