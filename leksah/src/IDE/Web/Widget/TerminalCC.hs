@@ -79,7 +79,7 @@ module IDE.Web.Widget.TerminalCC
   ) where
 
 import Control.Concurrent (forkIO, killThread)
-import Control.Concurrent.MVar (newMVar, withMVar)
+import Control.Concurrent.MVar (modifyMVar_, newMVar, withMVar)
 import Control.Exception (AsyncException(ThreadKilled), throwIO)
 import Control.Lens ((^.))
 import Control.Monad (forM, forM_, forever, mfilter, unless, when, void)
@@ -113,7 +113,7 @@ import Reflex.Dom.Core
         elAttr', elDynAttr, elDynAttr', listWithKey, text,
         widgetHold, _element_raw, EventName(Click, Keydown), (=:))
 import Language.Javascript.JSaddle
-       (JSM, JSVal, eval, fun, js, js0, js1, js2, js3, js4, jsg,
+       (JSM, JSVal, asyncFunction, eval, fun, js, js0, js1, js2, js3, js4, jsg,
         jss, liftJSM, new, obj, valIsNull, valIsUndefined, valToBool,
         valToNumber, valToText)
 
@@ -2303,33 +2303,35 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
         _ <- term ^. js1 ("onBell" :: Text) (fun $ \_ _ _ -> liftIO (pcBell cbs pane))
         -- the grid IS the tmux pane's cells; the box already matches
         _ <- term ^. js2 ("resize" :: Text) w h
-        -- Keystrokes → tmux.  ccSendBytes is fire-and-forget, so no forkIO:
-        -- sending inline keeps keystroke ORDER (concurrent forks could race
-        -- for the submit lock and swap two fast keypresses).
+        -- Keystrokes and mouse reports → tmux.
         -- (LeksahMouseScale.onData = term.onData with wheel reports batched
-        -- per animation frame; see terminalMouseScaleJs.)
-        _ <- jsg ("LeksahMouseScale" :: Text) ^. js2 ("onData" :: Text) term (fun $ \_ _ args -> case args of
-                (d : _) -> do
+        -- per animation frame, and SGR-pixel mouse reports already rescaled
+        -- into the pane's units; see terminalMouseScaleJs.)
+        --
+        -- An ASYNC callback: a sync one stops the page until leksah has
+        -- answered, which over a phone's network is a pause per scroll step
+        -- and per key (and the page's output arrives uncompressed while it
+        -- waits).  jsaddle runs each async call on a thread of its own, so
+        -- the page numbers them and they are sent to tmux in that order:
+        -- the next one due is sent as soon as it is here, and any that
+        -- arrive early wait in 'inputQ' for it.  ccSendBytes is
+        -- fire-and-forget, so sending under the MVar holds nothing up.
+        inputQ <- liftIO $ newMVar (0 :: Int, M.empty :: M.Map Int Text)
+        _ <- jsg ("LeksahMouseScale" :: Text) ^. js2 ("onData" :: Text) term (asyncFunction $ \_ _ args -> case args of
+                (nV : d : _) -> do
+                    n <- round <$> valToNumber nV
                     s <- valToText d
-                    -- SGR mouse reports (ESC [ < b;x;y M/m): in SGR-pixel
-                    -- mode (DECSET 1016) xterm's coordinates are ITS CSS px,
-                    -- but the pane's pixel geometry (TIOCGWINSZ) is tmux's
-                    -- window_cell_width/height per cell — about double.
-                    -- Rescale into the pane's units (LeksahMouseScale, fed by
-                    -- the cpx: query at xterm creation): the translation tmux
-                    -- itself does for a real client, which send-keys'd input
-                    -- bypasses.  Keystrokes skip the JS round trip.
-                    s' <- if "\ESC[<" `T.isInfixOf` s
-                            then valToText =<< jsg ("LeksahMouseScale" :: Text)
-                                     ^. js2 ("rescale" :: Text) term s
-                            else return s
                     -- Latency trace (µs-stamped, off unless the focus logger
                     -- is on): pairs with the ECHO record in the %output
                     -- write path, so a \"typing is slow\" episode shows
                     -- exactly which hop eats the time.
                     focusLog $ "[" <> T.unpack sessionId <> "] KEY pane="
-                        <> T.unpack pane <> " bytes=" <> show (T.length s')
-                    liftIO $ ccSendBytes cc pane (encodeUtf8 s')
+                        <> T.unpack pane <> " bytes=" <> show (T.length s)
+                    liftIO $ modifyMVar_ inputQ $ \(next, early) ->
+                      let go nx q = case M.lookup nx q of
+                            Just t  -> ccSendBytes cc pane (encodeUtf8 t) >> go (nx + 1) (M.delete nx q)
+                            Nothing -> return (nx, q)
+                      in go next (M.insert n s early)
                 _ -> return ())
         -- Intercept the tmux C-b prefix (when the pref is on).  Crucial for CC
         -- tabs: keystrokes here are send-keys'd into the pane, so a raw C-b never

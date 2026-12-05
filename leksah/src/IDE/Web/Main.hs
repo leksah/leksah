@@ -4689,7 +4689,12 @@ terminalMouseScaleJs = T.unlines
   , "    var accel = window.__leksahWheelAccel || 1;"
   , "    return Math.pow(Math.abs(e.deltaY) / unit, accel);"
   , "  }"
-  , "  function onData(term, cb){"
+  -- cb(n, data): n counts up from 0 per terminal, so leksah (whose async
+  -- callbacks may run out of order) can send them on in order.  SGR-pixel
+  -- mouse reports are rescaled here, before they go.
+  , "  function onData(term, cb0){"
+  , "    var seq = 0;"
+  , "    function cb(d){ if (d.indexOf('\\x1b[<') >= 0) d = rescale(term, d); cb0(seq++, d); }"
   , "    var held = '', armed = false;"
   , "    function flush(){ armed = false; if (held) { var h = held; held = ''; cb(h); } }"
   , "    function hold(d){ held += d; if (!armed) { armed = true; requestAnimationFrame(flush); } }"
