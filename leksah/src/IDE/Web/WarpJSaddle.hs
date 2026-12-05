@@ -398,7 +398,7 @@ logPageStats what st = do
     bytesBy <- readIORef (psBytesBy st)
     mapM_ (\(nm, (c, b)) -> IO.hPutStrLn IO.stderr $ "LEK   sent " <> show (b `div` 1024) <> " KB in "
                              <> show c <> " commands naming " <> T.unpack nm)
-        (take 30 (sortOn (Down . snd . snd) (M.toList bytesBy)))
+        (take 120 (sortOn (Down . fst . snd) (M.toList bytesBy)))
     syncBy <- readIORef (psSyncBy st)
     mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   sync " <> show n <> "x from " <> T.unpack site)
         (take 25 (sortOn (Down . snd) (M.toList syncBy)))
