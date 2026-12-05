@@ -40,7 +40,7 @@ import qualified Data.ByteString.Lazy as BL (toStrict, writeFile)
 import qualified Data.ByteString.Lazy.Char8 as BL8 (putStrLn)
 import Data.IORef (IORef, newIORef, atomicModifyIORef')
 import Data.Char (isSpace, isDigit, isHexDigit, toLower)
-import Data.List (isPrefixOf, isInfixOf, dropWhileEnd, sortBy, stripPrefix)
+import Data.List (isPrefixOf, isInfixOf, dropWhileEnd, sortBy, stripPrefix, tails, nub)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Ord (comparing)
 import Data.Text (Text)
@@ -52,18 +52,20 @@ import Data.Text.Encoding.Error (lenientDecode)
 import System.Directory
        (getCurrentDirectory, getHomeDirectory, doesFileExist,
         createDirectoryIfMissing, getPermissions, setPermissions,
-        setOwnerExecutable, getFileSize, renameFile)
+        setOwnerExecutable, getFileSize, renameFile, removeFile)
 import System.Environment (getArgs, getEnvironment, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode(ExitFailure), exitFailure)
 import System.FilePath
        ((</>), dropTrailingPathSeparator, takeDirectory, takeFileName)
 import System.Info (os)
 import System.IO
-       (Handle, IOMode(WriteMode), hClose, hPutStrLn, openFile, stderr, stdout, hFlush,
+       (Handle, IOMode(WriteMode, ReadMode), hClose, hPutStrLn, openFile, stderr, stdout, hFlush,
+        withBinaryFile,
         hSetBuffering,
         BufferMode(LineBuffering), isEOF)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Process (exitImmediately, getProcessID)
+import System.Posix.Files (setFileMode, ownerReadMode, ownerWriteMode, unionFileModes)
 import System.Posix.Signals
        (Handler(CatchOnce), installHandler, sigHUP, sigINT, sigTERM,
         signalProcessGroup)
@@ -126,6 +128,10 @@ usage = T.unlines
   , "                                     prompt: suspends the UI, evals, resumes"
   , "  leksah-cmd hs eval -f FILE | -     the same, code from FILE / stdin"
   , "  leksah-cmd ping                    print \"ok\" if the UI is up (silent-ish, exit 0/1)"
+  , "  leksah-cmd remote enable|disable|url|status"
+  , "                                     let the Leksah iOS/Android apps (or a browser on"
+  , "                                     another machine) open this leksah: enable makes a"
+  , "                                     token and prints the URL to open; disable removes it"
   , "  leksah-cmd screenshot [--window N] FILE"
   , "                                     capture a window to a PNG (wkwebview/webkitgtk);"
   , "                                     without --window, the ACTIVE window"
@@ -257,6 +263,10 @@ main = getArgs >>= \case
   -- launches (see claudeHooksFlag).  Never fails, never prints an error into
   -- the status line: see 'statusLine'.
   ("statusline":rest) -> statusLine rest
+
+  -- remote: access from other machines (IDE.Web.RemoteAccess).  Files only,
+  -- so it works whether or not leksah is running.
+  ("remote":rest) -> remoteCmd rest
 
   -- ping: exit 0 if the UI answered, 1 otherwise (for scripting).
   ("ping":_) -> pingOnce >>= \ok ->
@@ -1746,3 +1756,78 @@ hooksInstall args = do
                   Just a | Success xs <- (fromJSON a :: Result [Value]) -> xs
                   _ -> []
       in setKey "hooks" (setKey "PostToolUse" (toJSON (arr <> [hookEntry])) hooksVal) v
+
+-- | @leksah-cmd remote …@: the token that lets other machines (the Leksah iOS
+-- and Android apps, a browser on the LAN) open this leksah's UI.  The server
+-- side is "IDE.Web.RemoteAccess": with no token it listens on loopback only.
+remoteCmd :: [String] -> IO ()
+remoteCmd = \case
+  ["enable"] -> do
+    f <- remoteTokenPath
+    old <- readRemoteToken f
+    tok <- case old of
+      Just t  -> return t
+      Nothing -> do
+        bytes <- withBinaryFile "/dev/urandom" ReadMode (`BS.hGet` 32)
+        createDirectoryIfMissing True (takeDirectory f)
+        -- Owner-only before the token goes in.
+        writeFile f ""
+        setFileMode f (ownerReadMode `unionFileModes` ownerWriteMode)
+        let t = concatMap hexByte (BS.unpack bytes)
+        writeFile f (t <> "\n")
+        return t
+    putStrLn $ if isJust old then "Remote access was already on." else "Remote access is on."
+    putStrLn "If leksah is running, restart it (leksah-cmd restart) so that it listens\n\
+             \on the network.  Then open one of these in the Leksah app on the phone\n\
+             \(or in a browser on another machine):"
+    remoteUrls tok >>= mapM_ (putStrLn . ("  " <>))
+    putStrLn "The connection is plain HTTP: use it only on a network you trust."
+  ["disable"] -> do
+    f <- remoteTokenPath
+    ex <- doesFileExist f
+    when ex $ removeFile f
+    putStrLn $ if ex
+      then "Remote access is off: other machines are turned away now, and after a\n\
+           \restart leksah listens on loopback only again."
+      else "Remote access was already off."
+  ["url"] -> remoteTokenPath >>= readRemoteToken >>= \case
+    Nothing  -> hPutStrLn stderr "Remote access is off (leksah-cmd remote enable)." >> exitFailure
+    Just tok -> remoteUrls tok >>= mapM_ putStrLn
+  s | s `elem` [[], ["status"]] -> remoteTokenPath >>= readRemoteToken >>= \case
+    Nothing -> putStrLn "Remote access is off."
+    Just _  -> putStrLn "Remote access is on (leksah-cmd remote url prints the URL to open)."
+  _ -> hPutStrLn stderr "usage: leksah-cmd remote enable|disable|url|status" >> exitFailure
+  where
+    hexByte b = [hexDigit (b `div` 16), hexDigit (b `mod` 16)]
+    hexDigit n = "0123456789abcdef" !! fromIntegral n
+
+remoteTokenPath :: IO FilePath
+remoteTokenPath = (\h -> h </> ".leksah-0.17" </> "remote-access-token") <$> getHomeDirectory
+
+readRemoteToken :: FilePath -> IO (Maybe String)
+readRemoteToken f = doesFileExist f >>= \case
+  False -> return Nothing
+  True  -> do
+    t <- filter isHexDigit <$> readFile f
+    return (if length t >= 32 then Just t else Nothing)
+
+-- | The pairing URLs: this machine's mDNS name (macOS) and each IPv4 address
+-- other than loopback, on leksah's port, with the token.
+remoteUrls :: String -> IO [String]
+remoteUrls tok = do
+  port <- maybe (3367 :: Int) id . (>>= readMaybe) <$> lookupEnv "LEKSAH_PORT"
+  mdns <- if os == "darwin"
+    then (\n -> [ trim n <> ".local" | not (null (trim n)) ])
+           <$> (readProcess "scutil" ["--get", "LocalHostName"] "" `catch` none)
+    else return []
+  ifs <- readProcess "ifconfig" [] "" `catch` \(_ :: IOException) ->
+           readProcess "ip" ["-4", "-o", "addr", "show"] "" `catch` none
+  let addrs = nub [ takeWhile (/= '/') a
+                  | l <- lines ifs, ("inet" : a : _) <- tails (words l)
+                  , all (\c -> isDigit c || c `elem` ("./" :: String)) a
+                  , not ("127." `isPrefixOf` a) ]
+  return [ "http://" <> h <> ":" <> show port <> "/?leksah-token=" <> tok
+         | h <- mdns <> addrs ]
+  where
+    none (_ :: IOException) = return ""
+    trim = dropWhileEnd isSpace . dropWhile isSpace

@@ -121,7 +121,8 @@ import qualified Network.Wai as W
 import Network.Wai.Application.Static
        (defaultWebAppSettings, staticApp)
 import Network.Wai.Handler.Warp
-       (defaultSettings, setTimeout, setPort, runSettings, runSettingsSocket)
+       (defaultSettings, setTimeout, setPort, setHost, runSettings,
+        runSettingsSocket, Settings)
 import Network.WebSockets (defaultConnectionOptions)
 
 import Criterion.Measurement (initializeTime)
@@ -146,6 +147,7 @@ import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
 import IDE.Web.WarpJSaddle (jsaddleOrWatched)
+import IDE.Web.RemoteAccess (remoteAccessEnabled, remoteGate)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
 import GHCJS.DOM.Debug (addDebugMenu)
@@ -1391,7 +1393,8 @@ splitFrontendMain = do
   IO.hPutStrLn IO.stderr $
     "leksah split-frontend backend on http://127.0.0.1:" <> show leksahPort
     <> "/ (site root " <> site <> ")"
-  runSettings (setPort leksahPort (setTimeout 3600 defaultSettings)) =<<
+  settings <- serverSettings leksahPort
+  runSettings settings . remoteGate =<<
     jsaddleOr defaultConnectionOptions
               (bridgeBackendMain >> syncPoint)
               (\req sendResponse ->
@@ -2270,6 +2273,18 @@ capped fs
     (kept, dropped) = splitAt enumFileLimit fs
 
 #if !defined(ghcjs_HOST_OS)
+-- | The Warp settings for leksah's UI server on port @p@: loopback only,
+-- unless remote access is on ("IDE.Web.RemoteAccess"), when it listens on
+-- every IPv4 interface and 'remoteGate' asks other machines for the token.
+serverSettings :: Int -> IO Settings
+serverSettings p = do
+  remote <- remoteAccessEnabled
+  when remote $ IO.hPutStrLn IO.stderr $
+    "LEK remote access is on: the UI server on port " <> show p
+    <> " accepts other machines that have the token"
+  return $ setHost (if remote then "*4" else "127.0.0.1")
+         $ setPort p (setTimeout 3600 defaultSettings)
+
 startJSaddle :: Int -> (ByteString -> ByteString -> JSM () -> IO ()) -> JSM () -> IO ()
 startJSaddle p runJs jsm = do
   dataDir <- getDataDir
@@ -2279,14 +2294,16 @@ startJSaddle p runJs jsm = do
   -- wouldn't report the chosen port back).
   (actualPort, runServer) <-
     if p > 0
-      then return (p, \app -> runSettings (setPort p (setTimeout 3600 defaultSettings)) app)
+      then do
+        settings <- serverSettings p
+        return (p, runSettings settings . remoteGate)
       else do
         s <- socket AF_INET Stream defaultProtocol
         setSocketOption s ReuseAddr 1
         bind s (SockAddrInet 0 (tupleToHostAddress (127,0,0,1)))
         listen s 1024
         pn <- socketPort s
-        return (fromIntegral pn, \app -> runSettingsSocket (setTimeout 3600 defaultSettings) s app)
+        return (fromIntegral pn, runSettingsSocket (setTimeout 3600 defaultSettings) s . remoteGate)
   -- ghci mode: killing the warp thread closes the listener (warp brackets the
   -- bind), so a fresh :main after :reload can rebind it.
   warpTid <- forkIO $ runServer =<<
@@ -2334,8 +2351,9 @@ startJSaddle p runJs jsm = do
 debugJSaddle :: Int -> JSM () -> IO ()
 debugJSaddle p f = do
   dataDir <- getDataDir
+  settings <- serverSettings p
   debugWrapper $ \withRefresh registerContext ->
-    runSettings (setPort p (setTimeout 3600 defaultSettings)) =<<
+    runSettings settings . remoteGate =<<
       -- (leksah's jsaddleOr: a browser that reloads or closes retires its
       -- window instead of wedging every other — "IDE.Web.WarpJSaddle")
       jsaddleOrWatched defaultConnectionOptions
