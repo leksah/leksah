@@ -594,9 +594,14 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                   ui <- readCell (appUi (cApp ctx))
                   let shownIn = [ w | (w, ww) <- M.toList (ui ^. webWindows)
                                     , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                  let clampLog msg = hPutStrLn stderr $ "LEK [" <> show (cWindowId ctx) <> "] clamp "
+                          <> T.unpack lwId <> " " <> show lid <> ": " <> msg
                   if not (null shownIn) && cWindowId ctx `notElem` shownIn
-                    then atomicModifyIORef' leafClampsRef (\m -> (M.delete lid m, ()))
+                    then do
+                      clampLog ("let go (shown in " <> show shownIn <> ") wanted " <> show mb)
+                      atomicModifyIORef' leafClampsRef (\m -> (M.delete lid m, ()))
                     else do
+                    clampLog ("apply " <> show mb)
                     old <- atomicModifyIORef' leafClampsRef $ \m ->
                         ( maybe (M.delete lid m)
                                 (\(w', _, _) -> M.insert lid w' m) mb
