@@ -19,46 +19,67 @@
 --   on the clipboard, not draggable, no long-press "save image";
 -- * the URL itself is never shown as text;
 -- * it closes itself after 'pairCodeLife' seconds, and its code is revoked
---   when it closes, used or not;
+--   when it closes, used or not (or when its window does);
 -- * its scheme is @org.leksah.remote:@, so a phone's camera app hands it to
 --   the Leksah app, never to a browser.
 module IDE.Web.Widget.PairPhone
   ( pairPhoneDialog
   ) where
 
+import Control.Concurrent (forkIO)
+import Control.Monad (void)
 import Control.Monad.IO.Class (liftIO)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import qualified Data.Text as T
 
 import Reflex
        (constDyn, ffor, getPostBuild, holdDyn, leftmost, switchHold, never, delay,
-        performEvent_)
+        performEvent_, performEventAsync)
 import Reflex.Dom.Core
        (EventName(..), checkbox, def, domEvent, dyn, el, elAttr, elAttr',
         elDynAttr', elDynHtmlAttr', text, (=:), _checkbox_value, Event)
 
 import IDE.Web.Frame (MonadWidget)
+import IDE.Web.WindowScope (onCurrentScopeClose)
 #if !defined(ghcjs_HOST_OS)
 import qualified Codec.QRCode as QR
 import IDE.Web.RemoteAccess (pairingUrls, pairingQrUrls, revokePairCode, pairCodeLife)
 #endif
+
+-- | @act@ run off the frame thread (it runs @scutil@ and @ifconfig@, which
+-- can take a while, and every window's frames wait on the frame lock): the
+-- result fires when it is in.
+offFrame :: MonadWidget t m => IO a -> m (Event t a)
+offFrame act = do
+  pb <- getPostBuild
+  performEventAsync . ffor pb $ \_ done -> liftIO . void . forkIO $ act >>= done
+
+-- | Until the addresses are in.
+lookingUp :: MonadWidget t m => m (Event t ())
+lookingUp = do
+  title "Pair a Phone"
+  para "Looking up this computer's network addresses…"
+  button False "Cancel"
 
 -- | The dialog; fires when it should close.
 pairPhoneDialog :: forall t m . MonadWidget t m => m (Event t ())
 pairPhoneDialog =
   elAttr "div" ("class" =: "pair-phone-overlay" <> "style" =: overlayStyle) $
     elAttr "div" ("class" =: "pair-phone-dialog" <> "style" =: dialogStyle) $ do
-      urls <- liftIO lookupUrls
-      case urls of
+      urlsE <- offFrame lookupUrls
+      urlsD <- holdDyn Nothing (Just <$> urlsE)
+      r <- dyn . ffor urlsD $ maybe lookingUp $ \case
         Left why -> notOn why
         Right [] -> notOn "This computer has no network address a phone could reach."
         Right us -> mdo
           shownD <- holdDyn False (True <$ showE)
-          r <- dyn . ffor shownD $ \case
+          r' <- dyn . ffor shownD $ \case
             False -> warning
             True  -> qrStage (length us)
-          showE  <- switchHold never (fst <$> r)
-          switchHold never (snd <$> r)
+          showE  <- switchHold never (fst <$> r')
+          switchHold never (snd <$> r')
+      switchHold never r
 
 -- | Remote access is off (or not on in this leksah yet): say how to turn it on.
 notOn :: MonadWidget t m => Text -> m (Event t ())
@@ -98,18 +119,28 @@ warning = do
   return (domEvent Click showEl, cancelE)
 
 -- | The code, for one address at a time.  Fires (never, close).  A fresh
--- pairing code is made each time this stage is built.
+-- pairing code is made each time this stage is built, and revoked when it
+-- closes — or when its window does, which takes the dialog with it unclosed.
 qrStage :: forall t m . MonadWidget t m => Int -> m (Event t (), Event t ())
-qrStage _ = liftIO lookupQr >>= \case
-  Left why -> do
-    title "Pair a Phone"
-    para why
-    e <- button True "Close"
-    return (never, e)
-  Right (code, us) -> do
-    ((), closeE) <- qrShown us
-    performEvent_ (liftIO (revokePairCode code) <$ closeE)
-    return (never, closeE)
+qrStage _ = do
+  codeRef <- liftIO (newIORef Nothing)
+  liftIO . onCurrentScopeClose $ readIORef codeRef >>= mapM_ revokePairCode
+  qrE <- offFrame $ do
+    r <- lookupQr
+    either (const (return ())) (writeIORef codeRef . Just . fst) r
+    return r
+  qrD <- holdDyn Nothing (Just <$> qrE)
+  r <- dyn . ffor qrD $ \case
+    Nothing -> lookingUp
+    Just (Left why) -> do
+      title "Pair a Phone"
+      para why
+      button True "Close"
+    Just (Right (code, us)) -> do
+      ((), closeE) <- qrShown us
+      performEvent_ (liftIO (revokePairCode code) <$ closeE)
+      return closeE
+  (,) never <$> switchHold never r
 
 qrShown :: forall t m . MonadWidget t m => [(Text, Text)] -> m ((), Event t ())
 qrShown us = mdo

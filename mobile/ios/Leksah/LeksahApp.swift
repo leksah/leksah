@@ -21,11 +21,27 @@ struct LeksahApp: App {
             RootView()
                 .environmentObject(server)
                 .preferredColorScheme(.dark)
-                // A pairing link from the Camera app (org.leksah.remote://…).
+                // A pairing link from the Camera app (org.leksah.remote://…),
+                // or from anywhere else: confirmed before it re-pairs
+                // (ServerStore.acceptExternal).
                 .onOpenURL { url in
-                    if !server.accept(url.absoluteString) {
+                    if !server.acceptExternal(url.absoluteString) {
                         server.askAgain(because: "That is not a leksah pairing code.")
                     }
+                }
+                .alert(server.pendingLink.map { "Pair with \($0.host)?" } ?? "",
+                       isPresented: Binding(get: { server.pendingLink != nil },
+                                            set: { if !$0 { server.pendingLink = nil } }),
+                       presenting: server.pendingLink) { _ in
+                    Button("Pair") { server.confirmPending() }
+                    Button("Cancel", role: .cancel) { server.cancelPending() }
+                } message: { link in
+                    Text((server.pairingURL?.host.map {
+                            "This phone is paired with the leksah at \($0). Pair it with the leksah at \(link.host) instead?"
+                          } ?? "Connect this phone to the leksah at \(link.host)?")
+                         + "\n\nOnly do this if you have just scanned the code leksah showed on your own "
+                         + "computer (Workspace ▸ Pair a Phone…). The leksah you pair with sees everything "
+                         + "you type here.")
                 }
         }
     }

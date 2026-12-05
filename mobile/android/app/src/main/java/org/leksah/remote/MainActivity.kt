@@ -126,8 +126,43 @@ class MainActivity : Activity() {
     private fun acceptIntent(intent: Intent?): Boolean {
         val data = intent?.data ?: return false
         if (data.scheme != PAIR_SCHEME) return false
-        if (!accept(data.toString())) askForServer("That is not a leksah pairing code.")
+        val link = pairLink(data.toString())
+        if (link == null) askForServer("That is not a leksah pairing code.") else confirmPair(link)
         return true
+    }
+
+    // A pairing link from OUTSIDE the app (the camera, Lens, or any web page
+    // or app: the link is BROWSABLE).  One for a different leksah (another
+    // certificate) is only redeemed once the user says so: otherwise a link
+    // planted on a web page could quietly re-pair this phone with someone
+    // else's server, which would then see everything typed into it.  A link
+    // to the leksah already paired with (same certificate) needs no asking.
+    private fun confirmPair(link: PairLink) {
+        val current = prefs.getString(KEY, null)?.let { parse(it) }
+        val currentUri = current?.let { Uri.parse(it) }
+        if (currentUri?.getQueryParameter("leksah-cert")?.lowercase() == link.pin) {
+            redeem(link)
+            return
+        }
+        hideStatus()
+        val message = (if (currentUri == null) "Connect this phone to the leksah at ${link.host}?"
+            else "This phone is paired with the leksah at ${currentUri.host}. Pair it with the " +
+                 "leksah at ${link.host} instead?") +
+            "\n\nOnly do this if you have just scanned the code leksah showed on your own " +
+            "computer (Workspace ▸ Pair a Phone…). The leksah you pair with sees everything " +
+            "you type here."
+        AlertDialog.Builder(this)
+            .setTitle("Pair with ${link.host}?")
+            .setMessage(message)
+            .setPositiveButton("Pair") { _, _ -> redeem(link) }
+            .setNegativeButton("Cancel") { _, _ ->
+                when {
+                    current == null -> askForServer(null)
+                    web.url == null -> open(current)
+                }
+            }
+            .setCancelable(false)
+            .show()
     }
 
     // Another app, or the screen going off: hang up cleanly (leksah keeps this

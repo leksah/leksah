@@ -55,7 +55,9 @@ Other commands:
 - **`leksah-cmd remote disable`:** deletes the token. Remote clients are
   refused at once, and after a restart the HTTPS port closes.
 - **`leksah-cmd remote reset`:** makes a new token and certificate. Every
-  paired phone is turned away until it pairs again.
+  paired phone is turned away until it pairs again. Restart leksah too: a
+  running leksah serves the certificate it started with, and its QR code
+  names that one until it restarts.
 
 The loopback port has its own checks. Being on the same machine is not enough,
 because a web page open in a local browser can make the browser send requests
@@ -83,6 +85,11 @@ The QR code doesn't hold leksah's key. It holds a **one-time pairing code**:
 - **Not a web link:** the code's scheme is `org.leksah.remote:`, so the
   Camera app offers it to the Leksah app and never opens it in Safari.
   Nothing is sent in the clear: the app turns it into an `https` request.
+- **Asked first:** any app or web page can open an `org.leksah.remote:`
+  link, not just the camera. So a link from outside the app that names a
+  different leksah (another certificate) is only used after you tap
+  **Pair** in the app. A planted link can't quietly move the phone to
+  someone else's server.
 
 Whoever scans the code first, within those two minutes, gets into leksah,
 terminals included. So the dialog is careful too:
@@ -91,6 +98,8 @@ terminals included. So the dialog is careful too:
 - **Never stored:** the code is drawn in memory as an inline SVG. It is never a
   file or on the clipboard, it can't be dragged or saved with a long press,
   and its text isn't shown.
+- **Revoked on close:** closing the dialog, or the window it is in, revokes
+  the code, used or not.
 - **If the key leaks:** `leksah-cmd remote reset` makes a new key and unpairs
   every phone.
 
@@ -106,8 +115,9 @@ You can paste the URL instead:
 The `.local` name keeps working when the computer's address changes. The
 phone must be on the same network as the computer.
 
-- **Where the URL is kept:** the iOS app keeps it in the Keychain, the Android
-  app in its private preferences.
+- **Where the URL is kept:** the iOS app keeps it in the Keychain (this device
+  only), the Android app in its private preferences. Neither goes into a
+  backup or moves to a new phone; a new phone pairs again.
 - **Each launch:** the app opens the URL, and leksah sets the cookie again.
 - **The menu:** a three-finger tap brings up a menu to reload the page or
   change the server.
@@ -122,9 +132,14 @@ an agent's card, or pick a terminal in the flipper, and that terminal moves
 to the phone; pick it on the Mac and it moves back. A terminal is on one
 screen at a time, sized for that screen.
 
+The phone's window becomes the key window (the one ⌘-keys, menus and "bring
+here" act on) only when you touch it, not when it connects. When it goes,
+key goes back to the Mac window you were using before.
+
 - **Switching apps, locking the phone:** the app hangs up, and reconnects
   when you come back. leksah keeps the phone's window, terminals and all,
-  for 10 minutes. After that its terminals go back to a window on the Mac.
+  for 10 minutes. After that its terminals and open files go to a window
+  on the Mac. Quitting leksah meanwhile keeps them too, in a Mac window.
 - **leksah restarting, the Mac asleep, the network gone:** a banner says
   "Reconnecting to leksah…", and the page reloads when leksah answers again.
   leksah, for its part, gives up on a phone that stops answering its pings

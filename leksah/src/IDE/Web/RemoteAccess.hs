@@ -85,7 +85,7 @@ import Network.Socket (SockAddr(..), hostAddressToTuple, hostAddress6ToTuple)
 import qualified Network.Wai as W
 import Network.Wai.Handler.Warp
        (defaultSettings, runSettings, setHost, setPort, setTimeout)
-import Network.Wai.Handler.WarpTLS (runTLS, tlsSettings)
+import Network.Wai.Handler.WarpTLS (runTLS, tlsSettingsMemory)
 import System.Directory (doesFileExist)
 import System.Info (os)
 import qualified System.IO as IO
@@ -106,18 +106,29 @@ serveLeksah p app = do
     `finally` mapM_ killThread rtid
 
 -- | The HTTPS listener for other machines.
+--
+-- The certificate is read ONCE, here, and the listener serves those bytes:
+-- the fingerprint the QR code pins ('pairingTargets') is computed from the
+-- same bytes, so a @leksah-cmd remote reset@ (a new certificate on disk) can
+-- never make this leksah hand out a fingerprint its listener does not match.
+-- The new certificate is served from the next start.
 serveRemote :: Int -> W.Application -> IO ()
 serveRemote p app = do
-  cert <- remoteCertFile
-  key  <- remoteKeyFile
-  ok <- (&&) <$> doesFileExist cert <*> doesFileExist key
-  if not ok
-    then say "LEK remote access is on, but there is no certificate: run `leksah-cmd remote enable` again"
-    else do
+  certF <- remoteCertFile
+  keyF  <- remoteKeyFile
+  ok <- (&&) <$> doesFileExist certF <*> doesFileExist keyF
+  pems <- if not ok then return Nothing else
+    (Just <$> ((,) <$> B.readFile certF <*> B.readFile keyF))
+      `catch` \(_ :: IOException) -> return Nothing
+  case pems of
+   Nothing -> say "LEK remote access is on, but there is no certificate: run `leksah-cmd remote enable` again"
+   Just (cert, key) -> case certFingerprintOf cert of
+    Nothing -> say "LEK remote access is on, but its certificate is unreadable: run `leksah-cmd remote reset`"
+    Just fp -> do
       say $ "LEK remote access is on: HTTPS on port " <> show (remotePort p)
             <> " for other machines that have the token"
-      writeIORef remoteListening (Just (remotePort p))
-      (runTLS (tlsSettings cert key)
+      writeIORef remoteListening (Just (remotePort p, fp))
+      (runTLS (tlsSettingsMemory cert key)
              (setHost "*4" . setPort (remotePort p) $ setTimeout 3600 defaultSettings)
              (remoteGate app)
         `catch` \(e :: SomeException) ->
@@ -125,14 +136,15 @@ serveRemote p app = do
         `finally` writeIORef remoteListening Nothing
   where say = IO.hPutStrLn IO.stderr
 
--- | The HTTPS port, while this leksah's remote listener is up.
+-- | The HTTPS port, and the fingerprint of the certificate it serves, while
+-- this leksah's remote listener is up.
 {-# NOINLINE remoteListening #-}
-remoteListening :: IORef (Maybe Int)
+remoteListening :: IORef (Maybe (Int, String))
 remoteListening = unsafePerformIO (newIORef Nothing)
 
 -- | The port remote clients can reach this leksah on, if they can now.
 remoteListeningPort :: IO (Maybe Int)
-remoteListeningPort = readIORef remoteListening
+remoteListeningPort = fmap fst <$> readIORef remoteListening
 
 -- | The pairing URLs for this leksah, labelled with their host: its mDNS name
 -- (macOS) first, then each IPv4 address but loopback.  Each carries the token
@@ -159,11 +171,9 @@ pairingQrUrls = readRemoteToken >>= \case
 -- | @scheme://HOST:PORT/?CRED&leksah-cert=FP@ for each address of this
 -- machine a phone might reach.
 pairingTargets :: String -> String -> IO (Either Text [(Text, Text)])
-pairingTargets scheme cred = remoteListeningPort >>= \case
+pairingTargets scheme cred = readIORef remoteListening >>= \case
   Nothing -> return (Left "Remote access is not on in this leksah.")
-  Just port -> certFingerprint >>= \case
-      Nothing -> return (Left "leksah's remote-access certificate is missing.")
-      Just fp -> do
+  Just (port, fp) -> do
         mdns <- if os == "darwin"
           then (\n -> [ trim n <> ".local" | not (null (trim n)) ])
                  <$> (readProcess "scutil" ["--get", "LocalHostName"] "" `catch` none)
@@ -216,15 +226,11 @@ takePairCode c = do
     let live = M.filter (> now) m
     in (M.delete c live, B.length c == 64 && M.member c live)
 
--- | The SHA-256 fingerprint (lower-case hex) of the certificate's DER bytes.
-certFingerprint :: IO (Maybe String)
-certFingerprint = (`catch` \(_ :: SomeException) -> return Nothing) $ do
-  f <- remoteCertFile
-  ex <- doesFileExist f
-  if not ex then return Nothing else
-    B.readFile f >>= \pem -> return $ case pemParseBS pem of
-      Right (p : _) -> Just (show (hashWith SHA256 (pemContent p)))
-      _             -> Nothing
+-- | The SHA-256 fingerprint (lower-case hex) of a PEM certificate's DER bytes.
+certFingerprintOf :: B.ByteString -> Maybe String
+certFingerprintOf pem = case pemParseBS pem of
+  Right (p : _) -> Just (show (hashWith SHA256 (pemContent p)))
+  _             -> Nothing
 
 -- | The port remote clients use when leksah's own is @p@: @p + 1000@ (4367
 -- for the default 3367), so instances on neighbouring ports don't collide.
@@ -288,11 +294,18 @@ remoteGate app req respond
       Just tok
         -- A phone pairing: trade a one-time code for the token (see the
         -- module header).  POST, so no cache or history keeps the answer.
+        --
+        -- This is answered before any token is checked, so the body is read
+        -- only for a POST, and only up to 'pairBodyLimit': a larger one is
+        -- refused without being read in full (a multi-GB upload from anyone
+        -- on the network would otherwise be buffered in leksah's memory).
         | W.pathInfo req == ["leksah-pair"] -> do
-            body <- LBS.toStrict <$> W.strictRequestBody req
-            ok <- if W.requestMethod req == "POST" && B.length body <= 128
-                    then takePairCode (BC.filter (not . isSpace) body)
-                    else return False
+            mbody <- if W.requestMethod req == "POST"
+                       then readBodyUpTo pairBodyLimit req
+                       else return Nothing
+            ok <- case mbody of
+                    Just body -> takePairCode (BC.filter (not . isSpace) body)
+                    Nothing   -> return False
             if ok
               then do
                 IO.hPutStrLn IO.stderr $ "LEK paired a phone at " <> show (W.remoteHost req)
@@ -316,6 +329,23 @@ remoteGate app req respond
         | otherwise -> refuse req respond $
             "This leksah needs its remote-access token: open the URL "
             <> "`leksah-cmd remote url` prints on the machine running it."
+
+-- | The most a pairing request's body may be: the 64-hex-digit code, with
+-- room for a trailing newline.
+pairBodyLimit :: Int
+pairBodyLimit = 128
+
+-- | The request body, if it is at most @limit@ bytes.  Reads chunks only
+-- until the limit is passed, so a huge body costs a few chunks, not memory.
+readBodyUpTo :: Int -> W.Request -> IO (Maybe B.ByteString)
+readBodyUpTo limit req = go 0 []
+  where
+    go n acc = do
+      chunk <- W.getRequestBodyChunk req
+      let n' = n + B.length chunk
+      if B.null chunk then return (Just (B.concat (reverse acc)))
+      else if n' > limit then return Nothing
+      else go n' (chunk : acc)
 
 -- | No @Origin@ header (a plain navigation, an image…), or one naming this
 -- very server: @scheme://@ and the request's own @Host@.  Browsers send

@@ -2,8 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- leksah serves HTTPS with a pinned self-signed certificate; no cleartext
-         (res/xml/network_security_config.xml). -->
+         (res/xml/network_security_config.xml).  No backups and no transfer
+         to a new phone: the saved pairing URL holds the remote-access token
+         (res/xml/data_extraction_rules.xml for Android 12 on; allowBackup and
+         fullBackupContent for older). -->
     <application
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="Leksah"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
@@ -20,7 +26,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- The pairing QR code's link (MainActivity.pairLink): the camera
-                 opens it here, never in a browser. -->
+                 opens it here, never in a browser.  BROWSABLE because the
+                 camera and Lens hand links on as a browser would; a web page
+                 can therefore send one too, so a link from outside the app is
+                 always confirmed before it re-pairs (MainActivity.confirmPair). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

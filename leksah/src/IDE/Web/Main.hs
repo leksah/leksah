@@ -69,7 +69,7 @@ import Data.Map (mapKeys)
 import qualified Data.Map as M
        (Map, keys, elems, toList, toAscList, fromList, fromListWith, union,
         findWithDefault, lookup, insert, insertWith, adjust, delete,
-        member, filter, filterWithKey, keysSet, singleton, mapWithKey, mapMaybe, empty, size, null)
+        member, filter, filterWithKey, keysSet, singleton, mapWithKey, mapMaybe, empty, size, null, partition)
 import Data.Map (Map)
 import qualified Data.Set as S
        (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList)
@@ -1504,14 +1504,15 @@ freshWindowsRef = unsafePerformIO (newIORef S.empty)
 -- remote-access port): one more leksah window.  Never the Mac's window 0: a
 -- phone given window 0 would fight the Mac over it (one active tab, one tmux
 -- control client between them, each replacing the other's).  It starts at 100%
--- zoom whatever the Mac's window uses, and as the key window, since the
--- user is touching it.
+-- zoom whatever the Mac's window uses.  It is NOT made the key window: a
+-- phone that merely connects (or reconnects, waking in a pocket) must not
+-- take the Mac's ⌘-keys, menus and "bring here" away from the person at the
+-- Mac.  The phone's page claims key when it is touched ('claimKeyWindow').
 mintRemoteWindow :: App -> IO WindowId
 mintRemoteWindow app = do
   wid <- mintWindowId app
   modifyCell (appUi app) $ \ui ->
     ui & webWindows %~ M.adjust (\ww -> ww { _wwZoom = 100, _wwRemote = True }) wid
-       & activeWindow ?~ wid
   return wid
 
 -- | The window for a phone's connection: the one it had before ('prevRemote',
@@ -1524,9 +1525,7 @@ claimRemoteWindow :: App -> Maybe WindowId -> IO (WindowId, Int)
 claimRemoteWindow app prev = do
   ui <- readCell (appUi app)
   wid <- case prev of
-    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww -> do
-      modifyCell (appUi app) (activeWindow ?~ w)
-      return w
+    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww -> return w
     _ -> mintRemoteWindow app
   gen <- atomicModifyIORef' remoteGensRef $ \m ->
     let g = maybe 0 (+ 1) (M.lookup wid m) in (M.insert wid g m, g)
@@ -1536,6 +1535,33 @@ claimRemoteWindow app prev = do
 {-# NOINLINE remoteGensRef #-}
 remoteGensRef :: IORef (Map WindowId Int)
 remoteGensRef = unsafePerformIO (newIORef M.empty)
+
+-- | Window @wid@'s page was touched: make it the key window.  A REMOTE
+-- window that takes key from a Mac window remembers that window, and
+-- 'remoteWindowGone' gives key back to it — not to whichever Mac window
+-- happens to sort first.
+claimKeyWindow :: WindowId -> AppAction
+claimKeyWindow wid app = do
+  (prev, remote) <- stateCell (appUi app) $ \ui ->
+    let isRemote w = maybe False _wwRemote (M.lookup w (ui ^. webWindows))
+    in (ui & activeWindow ?~ wid, (ui ^. activeWindow, isRemote))
+  case prev of
+    Just p | remote wid, p /= wid, not (remote p) ->
+      atomicModifyIORef' remoteKeyPrevRef (\m -> (M.insert wid p m, ()))
+    _ -> return ()
+
+-- | The Mac window each remote window last took key from ('claimKeyWindow').
+{-# NOINLINE remoteKeyPrevRef #-}
+remoteKeyPrevRef :: IORef (Map WindowId WindowId)
+remoteKeyPrevRef = unsafePerformIO (newIORef M.empty)
+
+-- | Who gets key when remote window @wid@ goes: the Mac window it took key
+-- from, if that is still open, else any Mac window, else (none left) @wid@.
+keyAfterRemote :: WindowId -> Maybe WindowId -> WebUi -> Maybe WindowId
+keyAfterRemote wid prev ui =
+  let local w = maybe False (not . _wwRemote) (M.lookup w (ui ^. webWindows))
+      others = [ w | (w, ww) <- M.toList (ui ^. webWindows), w /= wid, not (_wwRemote ww) ]
+  in (prev >>= \p -> if local p then Just p else Nothing) <|> listToMaybe others
 
 -- | How long a phone's window waits for the phone to come back, in seconds.
 remoteWindowGrace :: Int
@@ -1551,10 +1577,9 @@ remoteWindowGone :: App -> WindowId -> Int -> IO ()
 remoteWindowGone app wid gen = do
   latest <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
   when latest $ do
+    prev <- M.lookup wid <$> readIORef remoteKeyPrevRef
     modifyCell (appUi app) $ \ui -> case ui ^. activeWindow of
-      Just a | a == wid ->
-        let others = [ w | (w, ww) <- M.toList (ui ^. webWindows), w /= wid, not (_wwRemote ww) ]
-        in ui & activeWindow .~ (listToMaybe others <|> Just wid)
+      Just a | a == wid -> ui & activeWindow .~ (keyAfterRemote wid prev ui <|> Just wid)
       _ -> ui
     void . forkIO $ do
       threadDelay (remoteWindowGrace * 1000000)
@@ -1563,20 +1588,45 @@ remoteWindowGone app wid gen = do
         atomicModifyIORef' remoteGensRef (\m -> (M.delete wid m, ()))
         dropRemoteWindow app wid
 
--- | A remote window's connection has gone: forget the window.  Its terminals
--- are put back on a remaining window by 'syncLwTabs' (their tmux sessions
--- live on).
+-- | A remote window's connection has gone: forget the window.  Its tabs —
+-- the files the phone opened, its terminals — move to the window that is key
+-- after it (as File ▸ Close Window's 'closeWindowMerge' does), so nothing
+-- opened on the phone vanishes from leksah.  'syncLwTabs' then squares the
+-- terminals with their leksah windows (their tmux sessions live on).
 dropRemoteWindow :: App -> WindowId -> IO ()
 dropRemoteWindow app wid = do
   unregisterWindowBridge wid
+  prev <- atomicModifyIORef' remoteKeyPrevRef (\m -> (M.delete wid m, M.lookup wid m))
   modifyCell (appUi app) $ \ui ->
     let rest = M.delete wid (ui ^. webWindows)
-    in if M.null rest then ui else syncLwTabs $
-         ui & webWindows .~ rest
-            & activeWindow %~ (\a -> if a == Just wid
-                                       then listToMaybe [ w | (w, ww) <- M.toList rest, not (_wwRemote ww) ]
-                                              <|> listToMaybe (M.keys rest)
-                                       else a)
+        key = case ui ^. activeWindow of
+                Just a | a /= wid, M.member a rest -> Just a
+                _ -> keyAfterRemote wid prev ui <|> listToMaybe (M.keys rest)
+    in case (M.lookup wid (ui ^. webWindows), key) of
+         (Just gone, Just target) -> syncLwTabs $
+           ui & webWindows .~ M.adjust (mergeWide0 gone) target rest
+              & activeWindow ?~ target
+         _ -> ui
+
+-- | Window @gone@'s wide0 tabs added to the end of window @tw@'s (a tab is in
+-- one window only, so none is listed twice); @tw@ keeps its own active tab.
+mergeWide0 :: WebWindow -> WebWindow -> WebWindow
+mergeWide0 gone tw =
+  tw { _wwWide0 = _wwWide0 tw ++ filter (`notElem` _wwWide0 tw) (_wwWide0 gone)
+     , _wwActive = _wwActive tw <|> _wwActive gone }
+
+-- | The windows a session file keeps.  A remote (phone) window is not one of
+-- them — the phone gets a new window when it next connects — but its tabs
+-- are: they go to the first Mac window, as they would when the phone's
+-- window is dropped ('dropRemoteWindow').
+sessionWindows :: Map WindowId WebWindow -> [WebWindow]
+sessionWindows wins =
+  let (remote, local) = M.partition _wwRemote wins
+      gone = defaultWebWindow { _wwWide0 = concatMap _wwWide0 (M.elems remote) }
+  in case M.elems local of
+       [] | M.null remote -> []
+          | otherwise -> [gone]
+       w : ws -> mergeWide0 gone w : ws
 
 -- | Adopt a 'WindowId' the native side already created, ensuring its 'WebWindow'
 -- exists (idempotent: keeps any entry the native seed already inserted).
@@ -1891,6 +1941,7 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- and every leksah-warp browser connection).
 #if defined(ghcjs_HOST_OS)
   let remote = False
+      pageInfo = [] :: [Text]
 #else
   -- Only the remote-access listener is HTTPS (the loopback port is plain
   -- HTTP, and native windows are not served over the network at all).
@@ -7198,7 +7249,10 @@ main showMenubar macTitlebar wid ctx = mdo
     void $ eval ("if (!window.__leksahTouchHook) { window.__leksahTouchHook = true;"
       <> " var t = function(){ window.leksahPageTouched && window.leksahPageTouched(); };"
       <> " window.addEventListener('pointerdown', t, true);"
-      <> " window.addEventListener('focus', t); }" :: Text)
+      -- Not on a remote page (https): a phone app's web view is focused
+      -- as it loads or comes back to the foreground, which is not the
+      -- user choosing it over the Mac.  A tap is.
+      <> " if (location.protocol !== 'https:') window.addEventListener('focus', t); }" :: Text)
   let claimKeyE = gate (not <$> current windowKeyD) pageTouchedE
   let menuClass = if showMenubar then "" else " no-menubar"
       titlebarClass = if macTitlebar then " mac-titlebar" else ""
@@ -11934,7 +11988,7 @@ main showMenubar macTitlebar wid ctx = mdo
           WebSession 6
             [ WebWindowSession (filter notPrefs (_wwWide0 ww)) (_wwActive ww)
                                (_wwTall ww) (_wwWide1 ww) (Just (_wwZoom ww))
-            | (_, ww) <- M.toList wins, not (_wwRemote ww) ]
+            | ww <- sessionWindows wins ]
             (M.toList (M.filterWithKey (\a k -> a /= "wide0" && notPrefs k) vis))
             (Just recF)
             -- v6: SESSIONLESS leksah windows (pure native views) persist
@@ -12195,7 +12249,7 @@ main showMenubar macTitlebar wid ctx = mdo
       <> ((^.. traverse . _ProjectCommand . commandAction . _Just) <$> workspaceE)
       <> ((^.. traverse . _ProjectPackageEvents . traverse . _PackageCommand . commandAction . _Just) <$> workspaceE)
       <> ([triggerBackgroundBuild] <$ editorE)
-      <> ([overUi (activeWindow ?~ wid)] <$ claimKeyE)
+      <> ([claimKeyWindow wid] <$ claimKeyE)
       -- Native view-leaf editors aren't in the tab fan above; their changes
       -- trigger the background build the same way.
       <> ([triggerBackgroundBuild] <$ layoutEditorChangedE)

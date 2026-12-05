@@ -12,6 +12,9 @@ final class ServerStore: ObservableObject {
     // A pairing code is being traded for the token: with which host.
     @Published private(set) var redeeming = false
     @Published private(set) var redeemingHost: String?
+    // A pairing link from outside the app, waiting for the user to say yes
+    // (acceptExternal).
+    @Published var pendingLink: PairLink?
 
     private static let account = "pairing-url"
     private static let service = Bundle.main.bundleIdentifier ?? "org.leksah.remote"
@@ -69,8 +72,16 @@ final class ServerStore: ObservableObject {
 
     static let pairScheme = "org.leksah.remote"
 
-    // The https URL to trade a pairing link's code at, the code, and the pin.
-    static func pairLink(_ text: String) -> (endpoint: URL, code: String, pin: String, host: String, port: Int?)? {
+    // A pairing link: the https URL to trade its code at, the code, and the pin.
+    struct PairLink {
+        let endpoint: URL
+        let code: String
+        let pin: String
+        let host: String
+        let port: Int?
+    }
+
+    static func pairLink(_ text: String) -> PairLink? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var comps = URLComponents(string: trimmed),
               comps.scheme?.lowercased() == pairScheme,
@@ -84,7 +95,7 @@ final class ServerStore: ObservableObject {
         comps.path = "/leksah-pair"
         comps.queryItems = nil
         guard let endpoint = comps.url else { return nil }
-        return (endpoint, code, pin, host, comps.port)
+        return PairLink(endpoint: endpoint, code: code, pin: pin, host: host, port: comps.port)
     }
 
     // A pairing URL or a pairing link, from the scanner, Paste or the Camera
@@ -97,7 +108,33 @@ final class ServerStore: ObservableObject {
         return true
     }
 
-    private func redeem(_ link: (endpoint: URL, code: String, pin: String, host: String, port: Int?)) {
+    // A pairing link from OUTSIDE the app (the Camera app, or any web page or
+    // app that opens an org.leksah.remote: link).  One for a different leksah
+    // (another certificate) waits for the user to say yes (pendingLink):
+    // otherwise a link planted on a web page could quietly re-pair this phone
+    // with someone else's server, which would then see everything typed into
+    // it.  A link to the leksah already paired with needs no asking.
+    @discardableResult
+    func acceptExternal(_ text: String) -> Bool {
+        guard let link = Self.pairLink(text) else { return false }
+        if let current = pairingURL, Self.certPin(of: current) == link.pin {
+            redeem(link)
+        } else {
+            pendingLink = link
+        }
+        return true
+    }
+
+    func confirmPending() {
+        if let link = pendingLink { pendingLink = nil; redeem(link) }
+    }
+
+    func cancelPending() {
+        pendingLink = nil
+        if pairingURL == nil { askAgain(because: nil) }
+    }
+
+    private func redeem(_ link: PairLink) {
         redeeming = true
         redeemingHost = link.host
         problem = nil

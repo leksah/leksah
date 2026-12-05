@@ -51,7 +51,7 @@ import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception
        (SomeException, SomeAsyncException, displayException, fromException,
         throwIO, try)
-import Control.Monad (forM, forM_, forever)
+import Control.Monad (forM, forM_)
 import Control.Monad.Fix (MonadFix)
 import Control.Monad.IO.Class (MonadIO(..))
 import Control.Monad.Reader (runReaderT)
@@ -194,18 +194,32 @@ attachGuarded scope remote onAbort rootElement jsSing w = do
   df <- createDocumentFragment doc
   -- A remote page's DOM updates go through a queue of its own, drawn in
   -- order by one thread for the window's lifetime.
+  --
+  -- That thread ends only when the scope closes (the close kills it, which
+  -- also frees it from a reply a gone page will never send).  Anything else
+  -- that reaches it, an ExitCode or an asynchronous exception included, is
+  -- reported and the queue drained on: a thread that died here would leave
+  -- the window drawing nothing, with no word of why.  (An ExitCode on a
+  -- forked thread never exited leksah anyway; leksah exits by
+  -- 'exitImmediately'.)
   render <- if not remote then return Nothing else do
     q <- liftIO newChan
     ctx <- askJSM
-    worker <- liftIO . forkIO . forever $ do
-      act <- readChan q
-      r <- try (runJSM act ctx)
-      case r of
-        Right () -> return ()
-        Left e
-          | isPassThrough e -> throwIO e
-          | otherwise -> reportSafely onAbort $
-              "DOM UPDATE FAILED (remote page; later updates still drawn): " <> displayException e
+    let drain = do
+          act <- readChan q
+          r <- try (runJSM act ctx)
+          case r of
+            Right () -> drain
+            Left e -> do
+              closed <- scopeIsClosed scope
+              if closed then return () else do
+                reportSafely onAbort $
+                  (if isPassThrough e
+                     then "DOM UPDATE INTERRUPTED (remote page; ignored, later updates still drawn): "
+                     else "DOM UPDATE FAILED (remote page; later updates still drawn): ")
+                  <> displayException e
+                drain
+    worker <- liftIO $ forkIO drain
     liftIO $ onScopeClose scope (killThread worker)
     return (Just q)
   -- Under 'frameLock': this call builds the whole widget tree AND fires its
