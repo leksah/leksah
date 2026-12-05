@@ -11452,7 +11452,12 @@ main showMenubar macTitlebar wid ctx = mdo
     let metaOnE    = leftmost [ updated metaOnD, tag (current metaOnD) metaPb ]
         metaOpenE  = (MetadataKey =: ("tall", Just ())) <$ ffilter id  metaOnE
         metaCloseE = [MetadataKey]                      <$ ffilter not metaOnE
+    -- A phone's window builds its side and bottom-bar panes only when they
+    -- are first shown (see 'tabsWidget').
+    remoteWin <- sample . current $
+      (\ui -> maybe False _wwRemote (M.lookup wid (ui ^. webWindows))) <$> cUi ctx
     (recentTabs, tabE, visibleTabsD, activePaneD, tabCloseBtnE) <- tabsWidget
+      remoteWin
       initialTabs
       initialVisibleTabs
       wide0OrderD

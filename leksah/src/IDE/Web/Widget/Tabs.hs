@@ -178,7 +178,10 @@ tabsCss = do
 
 tabsWidget
   :: (MonadWidget t m, Ord k, Show k, Eq v)
-  => Map k (Text, v)
+  -- | Build the side and bottom-bar tabs lazily too, like the wide0 ones (a
+  -- phone's window: see the LAZY note in the body).
+  => Bool
+  -> Map k (Text, v)
   -> Map Text k
   -- | The wide0 (editor/terminal) tabs owned by THIS OS window, in MRU/flip
   -- order, injected from shared per-window state.  wide0 membership and order
@@ -210,7 +213,7 @@ tabsWidget
   -> m ( Dynamic t [(Text, k)], Event t (Map k e), Dynamic t (Map Text k)
        , Dynamic t (Maybe k)    -- ^ the most-recently focused pane (active pane)
        , Event t [k])           -- ^ close (×) button clicks
-tabsWidget initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectTabE setRecentE focusedTabE peekTabE mkButtons mkTab = mdo
+tabsWidget lazyBars initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectTabE setRecentE focusedTabE peekTabE mkButtons mkTab = mdo
   let selectOrOpenTab = selectTabE' <> selectTabE <> reselectE
                           <> (M.fromList . map (swap . second fst) . M.toList <$> openTabE)
       -- When a *visible* tab is closed, point its area at a sibling tab (if any)
@@ -347,10 +350,14 @@ tabsWidget initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectT
       -- select-then-mount, since that is exactly what ⌘D/open always did.
       -- The fixed side/bottom-bar tabs stay EAGER: they are few, cheap, and
       -- some carry side effects that must run from boot (bell announcements,
-      -- error routing).
+      -- error routing).  Except with @lazyBars@, for a phone's window: there
+      -- every widget built costs round trips over the network (a hidden
+      -- Workspace, Log, Errors, … held up the pane on screen for minutes),
+      -- one pane is shown at a time, and the boot-time side effects run in
+      -- the Mac's own window anyway.
       area0 <- sample (current gridAreaD)
       vis0  <- sample (current visibleD)
-      if area0 /= "wide0" || vis0
+      if (area0 /= "wide0" && not lazyBars) || vis0
         then mkTab k selectedE (snd <$> v)
         else do
           mountedD <- holdUniqDyn =<< foldDyn (||) False (updated visibleD)
