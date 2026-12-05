@@ -31,12 +31,12 @@ import Control.Concurrent
         newEmptyMVar, forkIO, killThread, myThreadId,
         rtsSupportsBoundThreads, getNumCapabilities, setNumCapabilities)
 import GHC.Conc (getNumProcessors)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import System.IO.Unsafe (unsafePerformIO)
 import Control.Concurrent.STM (atomically, readTChan, readTVarIO)
 import GHC.Conc.Sync (labelThread)
 import IDE.Web.RestartRequest (setRestartHandler)
-import Control.Exception (SomeException, catch, try)
+import Control.Exception (SomeException, catch, evaluate, try)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.Stats
        (getRTSStats, getRTSStatsEnabled, RTSStats(..), GCDetails(..))
@@ -2490,6 +2490,60 @@ capped fs
       return kept
   where
     (kept, dropped) = splitAt enumFileLimit fs
+
+-- | The project files, as every window shares them ('requestWorkspaceFiles').
+-- Kept once for the whole process: as Strings the paths are ~24 bytes a
+-- character (~40 MB here), and each window — a phone, every time it
+-- connected — used to list the workspace and keep a copy of its own.
+data WsFiles = WsFiles
+  { wfFiles :: [FilePath]               -- ^ as 'enumerateWorkspaceFiles' lists them
+  , wfIndex :: Map FilePath [FilePath]  -- ^ the same by file name, for 'resolveLinkToken'
+  }
+
+-- | What a listing depends on: the package dirs, show hidden, show ignored.
+type WsFilesKey = ([FilePath], Bool, Bool)
+
+-- | The latest listing, with its key and when it was started.  An MVar, so a
+-- window that asks while another's listing is under way waits for that one.
+{-# NOINLINE wsFilesCache #-}
+wsFilesCache :: MVar (Maybe (WsFilesKey, UTCTime, WsFiles))
+wsFilesCache = unsafePerformIO (newMVar Nothing)
+
+-- | The windows to hand a new listing to ('subscribeWorkspaceFiles').
+{-# NOINLINE wsFilesSubs #-}
+wsFilesSubs :: IORef (Int, Map Int (WsFiles -> IO ()))
+wsFilesSubs = unsafePerformIO (newIORef (0, M.empty))
+
+-- | Be handed every new listing; returns the unsubscribe.
+subscribeWorkspaceFiles :: (WsFiles -> IO ()) -> IO (IO ())
+subscribeWorkspaceFiles h = do
+  k <- atomicModifyIORef' wsFilesSubs $ \(n, m) -> ((n + 1, M.insert n h m), n)
+  return . atomicModifyIORef' wsFilesSubs $ \(n, m) -> ((n, M.delete k m), ())
+
+-- | The project files for @key@, handed to @deliver@.  The cached listing
+-- serves when its key matches — unless @fresh@ (a remote refresh) asks for
+-- one started after this request, which then goes to EVERY subscribed
+-- window: they all move to the new copy together, and the old one is freed.
+-- Several windows refreshing at once list the files once.
+requestWorkspaceFiles :: String -> Bool -> WsFilesKey -> (WsFiles -> IO ()) -> IO ()
+requestWorkspaceFiles who fresh key@(dirs, h, i) deliver = do
+  asked <- getCurrentTime
+  r <- modifyMVar wsFilesCache $ \c -> case c of
+    Just (k, started, wf) | k == key, not fresh || started >= asked -> return (c, Left wf)
+    _ -> do
+      started <- getCurrentTime
+      fs <- enumerateWorkspaceFiles h i dirs
+      let wf = WsFiles fs (M.fromListWith (flip (++)) [ (takeFileName f, [f]) | f <- fs ])
+      -- Built here, off the frame thread, not by whichever window looks first.
+      _ <- evaluate (M.size (wfIndex wf))
+      return (Just (key, started, wf), Right wf)
+  case r of
+    Left wf -> do
+      IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files shared: " <> show (length (wfFiles wf))
+      deliver wf
+    Right wf -> do
+      IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files enumerated: " <> show (length (wfFiles wf))
+      mapM_ ($ wf) . M.elems . snd =<< readIORef wsFilesSubs
 
 #if !defined(ghcjs_HOST_OS)
 startJSaddle :: Int -> (ByteString -> ByteString -> JSM () -> IO ()) -> JSM () -> IO ()
@@ -10313,20 +10367,21 @@ main showMenubar macTitlebar wid ctx = mdo
     -- Enumerate OFF the frame thread (remote dirs = ssh round trips), and
     -- re-enumerate remote-project files on RemoteRefresh events (save/build/⟳
     -- — they have no watchers or polling).
+    -- The listing is shared by every window ('requestWorkspaceFiles'): this
+    -- one is handed each new listing, and asks for one when it is built, when
+    -- the inputs change, and on a remote refresh (which lists afresh).
     (wsFilesE, fireWsFiles) <- newTriggerEvent
+    liftIO $ onCurrentScopeClose =<< subscribeWorkspaceFiles fireWsFiles
     (remoteEnumRefreshE, fireRemoteEnumRefresh) <- newTriggerEvent
     _ <- liftIO $ registerRemoteRefresh fireRemoteEnumRefresh
     let hasRemoteB = any isRemotePath . (\(dirs, _, _) -> dirs) <$> current enumInputsD
     performEvent_ $ ffor (leftmost
-            [ (,) ("inputs" :: String) <$> updated enumInputsD
-            , (,) "build" <$> tag (current enumInputsD) wsFindPb
-            , (,) "remote refresh" <$> tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
-        \(why, (dirs, h, i)) -> liftIO . void . forkIO $ do
-            fs <- enumerateWorkspaceFiles h i dirs
-            IO.hPutStrLn IO.stderr $ "LEK [" <> show wid <> "] project files enumerated (" <> why
-                                     <> "): " <> show (length fs)
-            fireWsFiles fs
-    workspaceFilesD <- holdUniqDyn =<< holdDyn [] wsFilesE
+            [ (,) ("inputs" :: String, False) <$> updated enumInputsD
+            , (,) ("build", False) <$> tag (current enumInputsD) wsFindPb
+            , (,) ("remote refresh", True) <$> tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
+        \((why, fresh), key) -> liftIO . void . forkIO $
+            requestWorkspaceFiles ("[" <> show wid <> "] (" <> why <> ")") fresh key fireWsFiles
+    workspaceFilesD <- holdUniqDyn =<< holdDyn [] (wfFiles <$> wsFilesE)
     -- The terminal link provider ('termLinksJs') gets an OUTLINE of the
     -- project files (each root, two levels down, the extensions in use:
     -- 'linkOutline'), and asks here about the paths it cannot settle from it
@@ -10335,9 +10390,8 @@ main showMenubar macTitlebar wid ctx = mdo
     -- phone was sent it on every connection; the outline is ~1,300 lines.
     -- Sent when the file set changes.
     linkIndexRef <- liftIO (newIORef M.empty)
+    performEvent_ $ ffor wsFilesE $ liftIO . writeIORef linkIndexRef . wfIndex
     performEvent_ $ ffor (attach (current pkgDirsD) (updated workspaceFilesD)) $ \(roots, files) -> do
-        liftIO . writeIORef linkIndexRef $
-            M.fromListWith (flip (++)) [ (takeFileName f, [f]) | f <- files ]
         liftJSM . void $ jsg ("LeksahTermLinks" :: Text) ^. js1 ("setProjectFiles" :: Text)
           (linkOutline roots files)
     linkAskPb <- getPostBuild
