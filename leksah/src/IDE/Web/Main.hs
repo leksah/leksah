@@ -10080,12 +10080,17 @@ main showMenubar macTitlebar wid ctx = mdo
     _ <- liftIO $ registerRemoteRefresh fireRemoteEnumRefresh
     let hasRemoteB = any isRemotePath . (\(dirs, _, _) -> dirs) <$> current enumInputsD
     performEvent_ $ ffor (leftmost
-            [ updated enumInputsD
-            , tag (current enumInputsD) wsFindPb
-            , tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
-        \(dirs, h, i) -> liftIO . void . forkIO $
-            enumerateWorkspaceFiles h i dirs >>= fireWsFiles
+            [ (,) ("inputs" :: String) <$> updated enumInputsD
+            , (,) "build" <$> tag (current enumInputsD) wsFindPb
+            , (,) "remote refresh" <$> tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
+        \(why, (dirs, h, i)) -> liftIO . void . forkIO $ do
+            fs <- enumerateWorkspaceFiles h i dirs
+            IO.hPutStrLn IO.stderr $ "LEK [" <> show wid <> "] project files enumerated (" <> why
+                                     <> "): " <> show (length fs)
+            fireWsFiles fs
     workspaceFilesD <- holdUniqDyn =<< holdDyn [] wsFilesE
+    performEvent_ $ ffor (updated workspaceFilesD) $ \fs -> liftIO $
+        IO.hPutStrLn IO.stderr $ "LEK [" <> show wid <> "] project file index sent: " <> show (length fs)
     -- Keep the terminal link provider's project-file index in sync, so terminal
     -- output only turns real project files into Ctrl-clickable links.  Only
     -- when the set CHANGES (it is re-enumerated on every build of this widget
