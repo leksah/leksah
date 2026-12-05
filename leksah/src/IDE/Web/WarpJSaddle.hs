@@ -274,6 +274,7 @@ data PageStats = PageStats
     , psWaits   :: IORef (M.Map T.Text Int)  -- ^ batches that wait for an answer, by site
     , psSyncCbs :: IORef (M.Map Int T.Text)  -- ^ each sync callback made, and where
     , psSyncBy  :: IORef (M.Map T.Text Int)  -- ^ blocking sync requests, by their callback's site
+    , psBytesBy :: IORef (M.Map T.Text (Int, Int64))  -- ^ commands sent, by what they name: count, bytes
     }
 
 -- | The stats of each page still connected, by jsaddle context, so the
@@ -285,7 +286,7 @@ pageStats = unsafePerformIO (newIORef M.empty)
 newPageStats :: IO PageStats
 newPageStats = PageStats <$> (getCurrentTime >>= newIORef) <*> newIORef (0, 0) <*> newIORef (0, 0)
                          <*> newIORef (0, 0) <*> newIORef M.empty <*> newIORef M.empty
-                         <*> newIORef M.empty
+                         <*> newIORef M.empty <*> newIORef M.empty
 
 -- | If this batch asks the page a question, count it under its call site.
 --
@@ -308,12 +309,25 @@ noteWaits st b = case A.toJSON b of
                    | (i, c) <- zip [0 :: Int ..] cmdl, Just n <- [syncCb c]
                    , let (pre, rest) = splitAt i cmdl, let post = drop 1 rest ]
         mapM_ (\(n, site) -> atomicModifyIORef' (psSyncCbs st) (\m -> (M.insert n site m, ()))) made
+        -- What the bytes are: each command by the name it carries (a
+        -- string, a script, a property), or by its kind.
+        let tally = M.fromListWith (\(a, b) (c, d) -> (a + c, b + d))
+              [ (key, (1, n))
+              | c <- cmdl
+              , let n = LBS.length (A.encode c)
+              , key <- ("all " <> cmdTag c) : take 1 (names c) ]
+        atomicModifyIORef' (psBytesBy st) (\m -> (M.unionWith (\(a, b) (c, d) -> (a + c, b + d)) m tally, ()))
     _ -> return ()
   where
     syncCb (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
                         , Just (A.String "NewSyncCallback") <- KM.lookup "tag" d
                         , Just (A.Number n) <- KM.lookup "contents" d = Just (round n :: Int)
     syncCb _ = Nothing
+    cmdTag (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
+                        , Just (A.String t) <- KM.lookup "tag" d = "<" <> t <> ">"
+                        | Just (A.Object d) <- KM.lookup "Right" o
+                        , Just (A.String t) <- KM.lookup "tag" d = "<?" <> t <> ">"
+    cmdTag _ = "<?>"
     isAsk (A.Object o) = KM.member "Right" o
     isAsk _ = False
     askTag (A.Object o) | Just (A.Object d) <- KM.lookup "Right" o
@@ -362,7 +376,8 @@ notePageBuilt = do
                   getCurrentTime >>= writeIORef (psStart st)
                   mapM_ (\r -> writeIORef r (0, 0)) [psSent st, psReplies st, psSync st]
                   writeIORef (psWaits st) M.empty
-                  writeIORef (psSyncBy st) M.empty)
+                  writeIORef (psSyncBy st) M.empty
+                  writeIORef (psBytesBy st) M.empty)
               mst
 
 logPageStats :: String -> PageStats -> IO ()
@@ -380,6 +395,10 @@ logPageStats what st = do
         <> show yc <> " blocking sync requests (" <> show (yb `div` 1024) <> " KB)"
     mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   waited " <> show n <> "x at " <> T.unpack site)
         (take 25 (sortOn (Down . snd) (M.toList waits)))
+    bytesBy <- readIORef (psBytesBy st)
+    mapM_ (\(nm, (c, b)) -> IO.hPutStrLn IO.stderr $ "LEK   sent " <> show (b `div` 1024) <> " KB in "
+                             <> show c <> " commands naming " <> T.unpack nm)
+        (take 30 (sortOn (Down . snd . snd) (M.toList bytesBy)))
     syncBy <- readIORef (psSyncBy st)
     mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   sync " <> show n <> "x from " <> T.unpack site)
         (take 25 (sortOn (Down . snd) (M.toList syncBy)))
