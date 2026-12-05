@@ -36,7 +36,7 @@ import Reflex
        (foldDyn, holdDyn, holdUniqDyn, listViewWithKey, listWithKey, switchDyn,
         mergeMap, mergeWith, leftmost, attachWith, attachWithMaybe, current,
         ffilter, fmapMaybe, constDyn, Dynamic, sample, updated, never,
-        switchHold, ffor)
+        switchHold, ffor, tag, getPostBuild)
 import Reflex.Dom.Core
        (elDynAttr', elAttr, blank, (=:),
         divClass, Event, domEvent, EventName(..), dyn, _element_raw)
@@ -178,7 +178,10 @@ tabsCss = do
 
 tabsWidget
   :: (MonadWidget t m, Ord k, Show k, Eq v)
-  => Map k (Text, v)
+  -- | Build the side and bottom-bar tabs lazily too, like the wide0 ones (a
+  -- phone's window: see the LAZY note in the body).
+  => Bool
+  -> Map k (Text, v)
   -> Map Text k
   -- | The wide0 (editor/terminal) tabs owned by THIS OS window, in MRU/flip
   -- order, injected from shared per-window state.  wide0 membership and order
@@ -210,7 +213,7 @@ tabsWidget
   -> m ( Dynamic t [(Text, k)], Event t (Map k e), Dynamic t (Map Text k)
        , Dynamic t (Maybe k)    -- ^ the most-recently focused pane (active pane)
        , Event t [k])           -- ^ close (×) button clicks
-tabsWidget initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectTabE setRecentE focusedTabE peekTabE mkButtons mkTab = mdo
+tabsWidget lazyBars initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectTabE setRecentE focusedTabE peekTabE mkButtons mkTab = mdo
   let selectOrOpenTab = selectTabE' <> selectTabE <> reselectE
                           <> (M.fromList . map (swap . second fst) . M.toList <$> openTabE)
       -- When a *visible* tab is closed, point its area at a sibling tab (if any)
@@ -306,9 +309,25 @@ tabsWidget initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectT
       closeBtnE    = fmapMaybe (\(_, ks) -> if null ks then Nothing else Just ks) tabBtnE
   -- Render the tab bodies, capturing each one's mouse-down so we know which pane
   -- is active (the find bar routes to it; this replaces a JS focus callback).
+  -- With @lazyBars@ (a phone, always in narrow mode), only ONE area is on
+  -- screen: the area of the pane activated last, the editor area until then
+  -- (the same rule as Main's narrow-show class).  Each area has a visible tab,
+  -- but only the shown area's counts for building it lazily: otherwise the
+  -- side and bottom bars' visible tabs (Agents, Changes, …) were built at
+  -- startup behind the pane on screen, and the flipper waited for them.
+  shownAreaPb <- getPostBuild
+  let activeAreaD = (\vis mk -> listToMaybe [ a | (a, k') <- M.toList vis, Just k' == mk ])
+                      <$> visibleTabs <*> activePane
+  shownAreaD <- holdUniqDyn =<< holdDyn "wide0"
+                  (fmapMaybe id (leftmost [ updated activeAreaD
+                                          , tag (current activeAreaD) shownAreaPb ]))
   tabResultsD <- listWithKey tabsD $ \k v -> do
     gridAreaD <- holdUniqDyn $ fst <$> v
     visibleD <- holdUniqDyn $ S.member k <$> allVisibleTabs
+    -- Visible for building purposes ('lazyBars': visible AND in the shown area).
+    shownD <- if lazyBars
+      then holdUniqDyn $ (\vis a g -> vis && a == g) <$> visibleD <*> shownAreaD <*> gridAreaD
+      else return visibleD
     -- Is this the window's active (most-recently-focused) tab?  Drives the
     -- 'tab-active' class, which is the per-window gate for the pane chrome's
     -- active ring (exactly one lit ring per OS window; see terminalCss
@@ -347,13 +366,17 @@ tabsWidget initialTabs initialVisibleTabs wide0OrderD openTabE closeTabE selectT
       -- select-then-mount, since that is exactly what ⌘D/open always did.
       -- The fixed side/bottom-bar tabs stay EAGER: they are few, cheap, and
       -- some carry side effects that must run from boot (bell announcements,
-      -- error routing).
+      -- error routing).  Except with @lazyBars@, for a phone's window: there
+      -- every widget built costs round trips over the network (a hidden
+      -- Workspace, Log, Errors, … held up the pane on screen for minutes),
+      -- one pane is shown at a time, and the boot-time side effects run in
+      -- the Mac's own window anyway.
       area0 <- sample (current gridAreaD)
-      vis0  <- sample (current visibleD)
-      if area0 /= "wide0" || vis0
+      vis0  <- sample (current shownD)
+      if (area0 /= "wide0" && not lazyBars) || vis0
         then mkTab k selectedE (snd <$> v)
         else do
-          mountedD <- holdUniqDyn =<< foldDyn (||) False (updated visibleD)
+          mountedD <- holdUniqDyn =<< foldDyn (||) False (updated shownD)
           evE <- dyn $ ffor mountedD $ \m ->
               if m then mkTab k selectedE (snd <$> v) else return never
           switchHold never evE

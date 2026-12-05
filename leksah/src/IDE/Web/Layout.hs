@@ -590,6 +590,12 @@ layoutCss = do
     ".leksah-nav-item.leksah-nav-current" ? ("background" -: "var(--leksah-selection)")
     ".leksah-nav:focus" ? ("outline" -: "none")
     ".leksah-vlist:focus" ? ("outline" -: "none")
+    -- The Workspace and tmux trees zoom on their own (a pinch, or a
+    -- ctrl-wheel), each by its own factor: window.LeksahTreeZoom in
+    -- "IDE.Web.Main" sets these variables.  On the root's children, not the
+    -- root, so the scrolling pane keeps its size and only its rows grow.
+    ".workspace.leksah-nav > *" ? ("zoom" -: "var(--leksah-tree-zoom-workspace, 1)")
+    ".terminals.leksah-nav > *" ? ("zoom" -: "var(--leksah-tree-zoom-terminals, 1)")
 
     narrowCss
 

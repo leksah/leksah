@@ -64,7 +64,7 @@ import IDE.Problems.Types
         problemsByPath)
 import IDE.Web.Ctx (Ctx(..))
 import IDE.Web.Events
-       (IDEWidget(..), TabEvents(..), TerminalEvents(..), _OpenFile, TabKey(..),
+       (IDEWidget(..), TabEvents(..), TerminalEvents(..), WelcomeEvents(..), _OpenFile, TabKey(..),
         _ErrorsGoto, _MetadataGoto, _GrepGoto, _ChangesOpen, _ProjectFileEvents,
         _PackageFileEvents, _ProjectPackageEvents)
 import IDE.Web.Widget.Menu (menu)
@@ -314,6 +314,11 @@ editorWidget ctx allEvents saveFileE = do
         (\m -> listToMaybe [ loc | (_, dm) <- M.toList m
                                  , Just (Identity (TerminalGoto loc)) <- [DM.lookup TerminalTab dm] ])
         tabEvents
+      -- A recent file tapped on a phone's Welcome pane.
+      welcomeFileE :: Event t FilePath = fmapMaybe
+        (\m -> listToMaybe [ f | (_, dm) <- M.toList m
+                               , Just (Identity (WelcomeOpenFile f)) <- [DM.lookup WelcomeTab dm] ])
+        tabEvents
       -- Unified "go to a source location"; the Loc's path is the file to open.
       -- The Errors pane resolves a problem's path against its producing root
       -- before emitting, so 'problemLoc' here is already absolute.
@@ -323,7 +328,7 @@ editorWidget ctx allEvents saveFileE = do
         , grepGotoE
         , terminalGotoE
         , defGotoE ]        -- LSP go-to-definition
-      fileE = leftmost [ openFileE, locPath <$> gotoLocE ]
+      fileE = leftmost [ openFileE, welcomeFileE, locPath <$> gotoLocE ]
       -- Every open with its line (1 for a plain file open, the location's start
       -- line for a grep/error/metadata/terminal-link goto — 'Pos' is 0-based,
       -- the external editor's +line is 1-based).  Used only for external

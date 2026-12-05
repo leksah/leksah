@@ -19,7 +19,7 @@ import GHCJS.DOM.Node (contains)
 import qualified GHCJS.DOM.Types as DOM (Element(..))
 import qualified GHCJS.DOM.Event as Event (getTargetUnchecked)
 import GHCJS.DOM.EventM
-       (event, mouseClientXY, onSync, preventDefault)
+       (event, mouseClientXY, onSync, onAsync, preventDefault)
 import qualified GHCJS.DOM.GlobalEventHandlers as DOM (click, contextMenu)
 import GHCJS.DOM.GlobalEventHandlers (touchStart, mouseDown)
 
@@ -87,10 +87,13 @@ contextMenu parent menu = mdo
       (menuElement, menuEvent) <- elAttr' "div" ("class" =: "context-menu"
           <> "style" =: T.pack ("top:" <> show y <> "px; left:" <> show x <> "px;")) menu
       doc <- currentDocumentUnchecked
-      docMouseDownE <- wrapDomEventMaybe doc (`onSync` mouseDown) $ do
+      -- The outside-press listeners are asynchronous: they never prevent a
+      -- default, and a synchronous one is a blocking round trip on a remote
+      -- page (a phone) for every press while the menu is open.
+      docMouseDownE <- wrapDomEventMaybe doc (`onAsync` mouseDown) $ do
         t <- event >>= Event.getTargetUnchecked
         bool (Just ()) Nothing <$> contains (_element_raw menuElement) (Just (uncheckedCastTo Node t))
-      docTouchStartE <- wrapDomEventMaybe doc (`onSync` touchStart) $ do
+      docTouchStartE <- wrapDomEventMaybe doc (`onAsync` touchStart) $ do
         t <- event >>= Event.getTargetUnchecked
         bool (Just ()) Nothing <$> contains (_element_raw menuElement) (Just (uncheckedCastTo Node t))
 --      docScrollE <- wrapDomEvent doc (`onSync` touchStart) $ return ()
@@ -127,9 +130,9 @@ clickMenu anchor menu = mdo
             inMenu <- contains (_element_raw menuElement) (Just (uncheckedCastTo Node t))
             onAnchor <- contains (_element_raw anchor) (Just (uncheckedCastTo Node t))
             return (if inMenu || onAnchor then Nothing else Just ())
-      docMouseDownE <- wrapDomEventMaybe doc (`onSync` mouseDown) $
+      docMouseDownE <- wrapDomEventMaybe doc (`onAsync` mouseDown) $
         event >>= Event.getTargetUnchecked >>= liftJSM . isOutside
-      docTouchStartE <- wrapDomEventMaybe doc (`onSync` touchStart) $
+      docTouchStartE <- wrapDomEventMaybe doc (`onAsync` touchStart) $
         event >>= Event.getTargetUnchecked >>= liftJSM . isOutside
       return $ leftmost [ Nothing <$ docMouseDownE, Nothing <$ docTouchStartE, Just <$> menuEvent ]
   return (fmapMaybe id events)

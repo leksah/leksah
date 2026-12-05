@@ -3,6 +3,10 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE RecursiveDo #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE FlexibleContexts #-}
 -- SPDX-License-Identifier: Apache-2.0
 
 -- | Attaching the reflex network with a GUARDED frame loop.
@@ -41,29 +45,32 @@ module IDE.Web.Attach
   ( mainWidgetWithCssGuarded
   ) where
 
-import Control.Concurrent (ThreadId, forkIO)
-import Control.Concurrent.Chan (readChan, writeChan)
+import Control.Concurrent (ThreadId, forkIO, killThread)
+import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception
        (SomeException, SomeAsyncException, displayException, fromException,
         throwIO, try)
-import Control.Monad (forM, forM_, void)
+import Control.Monad (forM, forM_)
+import Control.Monad.Fix (MonadFix)
 import Control.Monad.IO.Class (MonadIO(..))
+import Control.Monad.Reader (runReaderT)
+import Control.Monad.Ref (MonadRef(..))
+import Unsafe.Coerce (unsafeCoerce)
 
 import Data.ByteString (ByteString)
 import Data.Dependent.Sum (DSum(..))
 import Data.Functor.Identity (Identity(..))
-import Data.IORef (newIORef, readIORef)
+import Data.IORef (IORef, newIORef, readIORef)
 import Data.Maybe (catMaybes)
-import qualified Data.Text as T (unpack)
+import qualified Data.Text as T (Text, unpack)
 import Data.Text.Encoding (decodeUtf8)
 
 import System.Exit (ExitCode)
 import System.IO.Unsafe (unsafePerformIO)
 
 import GHCJS.DOM (currentDocumentUnchecked)
-import GHCJS.DOM.Document (createDocumentFragment, getBodyUnchecked, getHeadUnchecked)
-import GHCJS.DOM.Element (setInnerHTML)
+import GHCJS.DOM.Document (createDocumentFragment, getBodyUnchecked)
 import GHCJS.DOM.Node (getOwnerDocumentUnchecked, toNode)
 import GHCJS.DOM.Types (JSM)
 import qualified GHCJS.DOM.Types as DOM
@@ -74,12 +81,18 @@ import Reflex.Dom.Core
         EventChannel, DomTimeline, DomHost, attachImmediateWidget,
         never, replaceElementContents, runDomHost,
         runHydrationDomBuilderT, runPostBuildT, runWithJSContextSingleton,
-        withJSContextSingleton)
-import Reflex.Host.Class (newEventWithTriggerRef)
+        withJSContextSingleton, HydrationDomBuilderT(..),
+        PerformEvent(..), performEventAsync, ffor)
+import Reflex.Host.Class (MonadReflexCreateTrigger, newEventWithTriggerRef)
+import Reflex.Requester.Base (RequesterT, runRequesterT, traverseRequesterData)
+import Reflex.TriggerEvent.Base (TriggerEventT, runTriggerEventT)
+import GHCJS.DOM.Types (MonadJSM, askJSM, runJSM)
 import qualified Language.Javascript.JSaddle as JS (eval)
+import Language.Javascript.JSaddle (call, toJSVal)
 #if !defined(ghcjs_HOST_OS)
-import Language.Javascript.JSaddle (askJSM)
+import Language.Javascript.JSaddle (valToText, JSException(..))
 import Language.Javascript.JSaddle.Types (JSContextRef(..))
+import System.Timeout (timeout)
 #endif
 
 import IDE.Web.WindowScope
@@ -139,18 +152,33 @@ withFrameLock act = withMVar frameLock (const act)
 -- the current scope during the build and during every frame, so whatever the
 -- network subscribes to is undone when the window closes — and closing it
 -- ends the frame loop, between frames.
+--
+-- @remote@ is a page in a browser elsewhere (a phone), reached over the
+-- network: see 'runHydrationDomBuilderTQueued' for how it is drawn.
 mainWidgetWithCssGuarded
   :: WindowScope           -- ^ this window's lifetime
+  -> Bool                  -- ^ a remote page (a phone)
   -> (String -> IO ())     -- ^ report an aborted frame (must not throw)
   -> ByteString            -- ^ CSS for the @\<head\>@
   -> (forall x. Widget x ())
   -> JSM ()
-mainWidgetWithCssGuarded scope onAbort css w = withJSContextSingleton $ \jsSing -> do
+mainWidgetWithCssGuarded scope remote onAbort css w = withJSContextSingleton $ \jsSing -> do
   doc <- currentDocumentUnchecked
-  headElement <- getHeadUnchecked doc
-  setInnerHTML headElement $ "<style>" <> T.unpack (decodeUtf8 css) <> "</style>"
+  -- The first build replaces the page's whole <head> with leksah's own
+  -- stylesheet.  A later one on the same page (a phone reconnecting: its
+  -- page, and every script leksah ran in it, lives on) replaces just that
+  -- stylesheet's text, keeping the <style>s those scripts added since (the
+  -- terminal key bar's, Monaco's token colours, the hover tips').
+  setCss <- JS.eval ("(function(css){"
+    <> "var s = document.getElementById('leksah-app-css');"
+    <> "if (s) { s.textContent = css; return; }"
+    <> "document.head.innerHTML = '';"
+    <> "s = document.createElement('style'); s.id = 'leksah-app-css'; s.textContent = css;"
+    <> "document.head.appendChild(s); })" :: T.Text)
+  cssVal <- toJSVal (decodeUtf8 css)
+  _ <- call setCss setCss [cssVal]
   body <- getBodyUnchecked doc
-  attachGuarded scope onAbort body jsSing w
+  attachGuarded scope remote onAbort body jsSing w
 
 -- | 'Reflex.Dom.Core.attachWidget'' with 'guardedAsyncEvents' in place of
 -- reflex-dom's unguarded @processAsyncEvents@.  The body below mirrors
@@ -167,14 +195,44 @@ mainWidgetWithCssGuarded scope onAbort css w = withJSContextSingleton $ \jsSing 
 -- an aborted frame, and this window alone is given up on.
 attachGuarded
   :: DOM.IsElement e
-  => WindowScope -> (String -> IO ()) -> e -> JSContextSingleton x -> Widget x ()
+  => WindowScope -> Bool -> (String -> IO ()) -> e -> JSContextSingleton x -> Widget x ()
   -> JSM ()
-attachGuarded scope onAbort rootElement jsSing w = do
+attachGuarded scope remote onAbort rootElement jsSing w = do
   -- Before anything is built: make requestAnimationFrame robust to a page
   -- WebKit considers hidden (see 'rafFallbackJs').
   _ <- JS.eval rafFallbackJs
   doc <- getOwnerDocumentUnchecked rootElement
   df <- createDocumentFragment doc
+  -- A remote page's DOM updates go through a queue of its own, drawn in
+  -- order by one thread for the window's lifetime.
+  --
+  -- That thread ends only when the scope closes (the close kills it, which
+  -- also frees it from a reply a gone page will never send).  Anything else
+  -- that reaches it, an ExitCode or an asynchronous exception included, is
+  -- reported and the queue drained on: a thread that died here would leave
+  -- the window drawing nothing, with no word of why.  (An ExitCode on a
+  -- forked thread never exited leksah anyway; leksah exits by
+  -- 'exitImmediately'.)
+  render <- if not remote then return Nothing else do
+    q <- liftIO newChan
+    ctx <- askJSM
+    let drain = do
+          act <- readChan q
+          r <- try (runJSM act ctx)
+          case r of
+            Right () -> drain
+            Left e -> do
+              closed <- scopeIsClosed scope
+              if closed then return () else do
+                reportSafely onAbort $
+                  (if isPassThrough e
+                     then "DOM UPDATE INTERRUPTED (remote page; ignored, later updates still drawn): "
+                     else "DOM UPDATE FAILED (remote page; later updates still drawn): ")
+                  <> displayException e
+                drain
+    worker <- liftIO $ forkIO drain
+    liftIO $ onScopeClose scope (killThread worker)
+    return (Just q)
   -- Under 'frameLock': this call builds the whole widget tree AND fires its
   -- post-build frame, all on the shared Spider timeline.
   built <- liftIO . try . withFrameLock . withCurrentScope scope . attachImmediateWidget $ \hydrationMode events -> do
@@ -191,7 +249,10 @@ attachGuarded scope onAbort rootElement jsSing w = do
           , _hydrationDomBuilderEnv_hydrationMode = hydrationMode
           }
     a <- runWithJSContextSingleton
-           (runPostBuildT (runHydrationDomBuilderT w builderEnv events) postBuild)
+           (runPostBuildT (case render of
+                             Nothing -> runHydrationDomBuilderT w builderEnv events
+                             Just q  -> runHydrationDomBuilderTQueued q w builderEnv events)
+                          postBuild)
            jsSing
     return ((a, events), postBuildTriggerRef)
   case built of
@@ -203,13 +264,70 @@ attachGuarded scope onAbort rootElement jsSing w = do
           <> " stays blank until leksah restarts): " <> displayException e
     Right ((_, events), fc) -> do
       replaceElementContents rootElement df
-      t <- liftIO $ guardedAsyncEvents scope onAbort events fc
+#if !defined(ghcjs_HOST_OS)
+      jsCtx <- askJSM
+      let describe e = case fromException e of
+            -- A JavaScript exception: say what it was (message and stack),
+            -- asked of the page after the frame lock is released, and only
+            -- for a moment, in case the page is what is broken.
+            Just (JSException v) -> do
+              r <- timeout 2000000 . (`runJSM` jsCtx) $ do
+                f <- JS.eval ("(function(e){ try { return (e && e.message !== undefined)"
+                              <> " ? String(e.message) + ' | ' + String(e.stack || '')"
+                              <> " : JSON.stringify(e); } catch (x) { return String(e); } })" :: T.Text)
+                valToText =<< call f f [v]
+              return $ "JSException: " <> maybe "(the page did not say what)" T.unpack r
+            Nothing -> return (displayException e)
+#else
+      let describe = return . displayException
+#endif
+      t <- liftIO $ guardedAsyncEvents scope onAbort describe events fc
 #if !defined(ghcjs_HOST_OS)
       ctx <- contextId <$> askJSM
       liftIO $ registerContextThread ctx t
 #else
       pure (const () t)
 #endif
+
+-- | 'runHydrationDomBuilderT' for a REMOTE page: the same builder, with the
+-- DOM updates drawn by a queue instead of in animation frames.
+--
+-- reflex-dom applies every DOM change after the first build (a 'dyn'
+-- swap, an attribute, a list insert) from a @requestAnimationFrame@
+-- callback, inside jsaddle's @synchronously@, so a frame's changes land
+-- together.  In the native windows a synchronous call costs nothing.  In a
+-- browser elsewhere each such callback is a blocking XMLHttpRequest round
+-- trip, two at least, with the page frozen meanwhile: a phone took over a
+-- hundred of them to start, at a Wi-Fi latency each.
+--
+-- Here each change is put on the window's queue, and its thread draws it
+-- (in order, as the frames had) with ordinary asynchronous jsaddle calls:
+-- pipelined over the websocket, waiting only where a value has to be read
+-- back.  What is lost is a frame's changes landing in one paint, which a
+-- phone on Wi-Fi never had anyway.
+--
+-- reflex-dom doesn't export the render hook's constructor ('DomRenderHookT',
+-- a newtype over 'RequesterT'), hence the coercion: the same value, with
+-- this function's runner in place of @runDomRenderHookT@'s.  Keep it in step
+-- with @runDomRenderHookT@ when the reflex-dom pin moves.
+runHydrationDomBuilderTQueued
+  :: forall s t m a.
+     ( MonadFix m, PerformEvent t m, MonadReflexCreateTrigger t m
+     , MonadJSM (Performable m), MonadRef m, Ref m ~ IORef )
+  => Chan (JSM ())
+  -> HydrationDomBuilderT s t m a
+  -> HydrationDomBuilderEnv t m
+  -> Chan [DSum (EventTriggerRef t) TriggerInvocation]
+  -> m a
+runHydrationDomBuilderTQueued q (HydrationDomBuilderT a) env events =
+  flip runTriggerEventT events $ do
+    let hooked :: RequesterT t JSM Identity (TriggerEventT t m) a
+        hooked = unsafeCoerce (runReaderT a env)
+    rec (result, req) <- runRequesterT hooked rsp
+        rsp <- performEventAsync $ ffor req $ \rm done ->
+          liftIO . writeChan q $
+            traverseRequesterData (fmap Identity) rm >>= liftIO . done
+    return result
 
 -- | reflex-dom applies EVERY DOM change (attribute updates, 'dyn' swaps, list
 -- inserts) inside @requestAnimationFrame@ ('runInAnimationFrame' in
@@ -256,9 +374,9 @@ rafFallbackJs = concat
 -- Spider timeline is shared by every window, and an asynchronous exception
 -- mid-propagation could leave it inconsistent for the windows that remain.
 guardedAsyncEvents
-  :: WindowScope -> (String -> IO ()) -> EventChannel
+  :: WindowScope -> (String -> IO ()) -> (SomeException -> IO String) -> EventChannel
   -> FireCommand DomTimeline DomHost -> IO ThreadId
-guardedAsyncEvents scope onAbort events (FireCommand fire) = do
+guardedAsyncEvents scope onAbort describe events (FireCommand fire) = do
   onScopeClose scope (writeChan events [])
   forkIO loop
  where
@@ -281,8 +399,9 @@ guardedAsyncEvents scope onAbort events (FireCommand fire) = do
       -- Never swallow a restart/exit request or an async exception: leksah
       -- exits by throwing, and a killed thread must stay killed.
       | isPassThrough e -> throwIO e
-      | otherwise -> reportSafely onAbort
-          ("FRAME ABORTED (exception on the frame thread): " <> displayException e)
+      | otherwise -> do
+          what <- either (\(_ :: SomeException) -> displayException e) id <$> try (describe e)
+          reportSafely onAbort ("FRAME ABORTED (exception on the frame thread): " <> what)
 
 -- | Report without ever throwing: the reporter runs on the very thread it
 -- is reporting for, so a throwing reporter would put us right back where we

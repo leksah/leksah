@@ -22,7 +22,7 @@ import Clay
         fontSize, borderStyle, textDecoration, margin, middle, start,
         padding, px, borderRadius, inlineBlock,
         overflowY, pointerEvents, textAlign, width, height, pct, top,
-        zIndex, absolute, position, (-:), borderColor, borderWidth, solid,
+        zIndex, absolute, position, (-:), borderColor, borderWidth, solid, dashed,
         (?), Css, Auto(..), None(..),
         Center(..), Color(..), Background(..), VerticalAlign(..))
 import qualified Clay (display)
@@ -141,6 +141,20 @@ flipperCss = do
     verticalAlign middle
   ".flip-win-icon.shared" ?
     borderColor (Other "var(--leksah-fg-dim)")
+  -- A phone's window: a little phone, upright, with the same colour.  While
+  -- the phone is away (locked, another app, out of range) only its outline,
+  -- in the window's colour (set inline).
+  ".flip-win-icon.phone" ? do
+    width (px 7)
+    height (px 13)
+    borderRadius (px 2) (px 2) (px 2) (px 2)
+    borderWidth (px 1)
+    margin (px 0) (px 10) (px 0) (px 2)
+  ".flip-win-icon.phone.offline" ? do
+    borderWidth (px 2)
+    width (px 5)
+    height (px 11)
+    borderStyle dashed
   -- Per-entry type icon: file icon for editors, the tmux-window icon (with its
   -- alert fill/colour) for terminals and their panes.  Sized to sit centred on
   -- the label, a small gap before the text.

@@ -78,8 +78,8 @@ module IDE.Web.Widget.TerminalCC
   ( terminalCCWidget
   ) where
 
-import Control.Concurrent (forkIO, killThread)
-import Control.Concurrent.MVar (newMVar, withMVar)
+import Control.Concurrent (forkIO, killThread, threadDelay)
+import Control.Concurrent.MVar (modifyMVar_, newMVar, withMVar)
 import Control.Exception (AsyncException(ThreadKilled), throwIO)
 import Control.Lens ((^.))
 import Control.Monad (forM, forM_, forever, mfilter, unless, when, void)
@@ -91,6 +91,7 @@ import Data.IORef
        (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef,
         writeIORef)
 import qualified Data.Map.Strict as M
+import qualified Data.Text.Read as TR
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Text (Text)
@@ -113,17 +114,17 @@ import Reflex.Dom.Core
         elAttr', elDynAttr, elDynAttr', listWithKey, text,
         widgetHold, _element_raw, EventName(Click, Keydown), (=:))
 import Language.Javascript.JSaddle
-       (JSM, JSVal, eval, fun, js, js0, js1, js2, js3, js4, jsg,
+       (JSM, JSVal, asyncFunction, eval, fun, js, js0, js1, js2, js3, js4, jsg,
         jss, liftJSM, new, obj, valIsNull, valIsUndefined, valToBool,
         valToNumber, valToText)
 
 import IDE.App (appUi, getGlobalApp)
-import IDE.DebugLog (focusLog)
+import IDE.DebugLog (focusLog, metaLog)
 import IDE.Problems.Types (Loc(..), Pos(..), pointRange)
 import IDE.Reactive (readCell)
 import IDE.Web.Ctx (Ctx(..))
 import IDE.Web.Model
-       (TabKey, leksahWindows, webWindows, WebWindow(..),
+       (TabKey(..), leksahWindows, webWindows, WebWindow(..),
         LeksahWindow(..), PaneContent(..), PaneKind(..), LeafId(..))
 import IDE.Web.Events (TerminalEvents(..))
 import IDE.Web.WindowBridge (setFocusedLeaf)
@@ -132,7 +133,7 @@ import IDE.Web.WakeOnLan (ensureAwake)
 import IDE.Web.TmuxServer (remoteViewerAttach)
 import IDE.Web.Dom
        (nextFrame, observeResize, holdsFocus, activeTagName, focusElement,
-        focusFirst, toggleClassWhere)
+        focusFirst, toggleClassWhereIs)
 import GHCJS.DOM.Types (Element(..), IsParentNode)
 import IDE.Web.ReplTmux (tmuxSocket)
 import IDE.Web.SplitLayout
@@ -140,10 +141,12 @@ import IDE.Web.SplitLayout
         singlePaneWindow, lwWindowIds, paneForWindow)
 import IDE.Web.Widget.LwView (publishLwGeom, lwGeom, modifyLeksahWindow)
 import IDE.Web.SnapRequest (requestSnapPane)
+import IDE.Web.WindowScope (onCurrentScopeClose)
+import qualified IDE.Web.Model as Model (WindowId(..))
 import IDE.Web.TerminalInput
        (registerTerminalCC, unregisterTerminalCC, registerCCStop,
         unregisterCCStop, registerTerminalSplits,
-        unregisterTerminalSplits, registerTerminalFocus, unregisterTerminalFocus,
+        unregisterTerminalSplits, registerTerminalFocus, unregisterTerminalFocus, windowFocusKey,
         isActiveTerminal)
 import IDE.Web.HostFlags (getBrowserHosted, flipHintText)
 import IDE.Web.JsaddleTunnel
@@ -313,6 +316,10 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
     -- Id of this widget's control-client teardown registration (see
     -- registerCCStop), read back by the EvExit cleanup below.
     ccStopIdRef <- liftIO $ newIORef (0 :: Integer)
+    -- When this OS window goes (a closed window, or a phone that
+    -- disconnected), its control client goes with it: nothing else would
+    -- detach a client whose terminal no other window opens again.
+    liftIO . onCurrentScopeClose $ readIORef ccStopIdRef >>= unregisterCCStop lwId
     -- Registration ids of this widget's TerminalInput registry entries (CC
     -- runner / split selector / focus callbacks): id-guarded so this widget's
     -- EvExit can never unregister a REPLACEMENT widget's entries for the same
@@ -565,8 +572,46 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- set-option round trip runs once per window, not once per
             -- resize step (a divider drag is a storm of clamp updates).
             manualWinsRef <- liftIO $ newIORef (S.empty :: S.Set WindowId)
+            -- The latest size each leaf asked for (see the check in 'clampLeaf').
+            lastWantRef <- liftIO $ newIORef (M.empty :: M.Map LeafId (Int, Int))
+            -- Is this leksah window shown in THIS OS window (or nowhere yet)?
+            -- A copy left behind when it moves to another window (a phone)
+            -- must not size tmux ('clampLeaf' lets go), and when it comes
+            -- back it must size tmux again even though its own measurements
+            -- haven't changed: the other window has sized it meanwhile.
+            -- Part of each leaf's clamp target, so a return re-clamps.
+            ownedHereD <- holdUniqDyn $ ffor (cUi ctx) $ \ui ->
+                let shownIn = [ w | (w, ww) <- M.toList (ui ^. webWindows)
+                                  , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                in null shownIn || cWindowId ctx `elem` shownIn
             let clampLeaf :: LeafId -> Maybe (WindowId, Int, Int) -> IO ()
                 clampLeaf lid mb = withMVar clampLock $ \_ -> do
+                  -- A leksah window that has moved to another OS window
+                  -- (the flipper, an agent card) is sized there now.  This
+                  -- copy is on its way out, but its last measurements and
+                  -- its teardown can arrive after the new copy has sized
+                  -- the window, a phone's especially; acting on them left
+                  -- a terminal moved back to the Mac at the phone's size.
+                  -- So it lets go of its clamps without touching tmux.
+                  let shownInNow = do
+                        ui <- readCell (appUi (cApp ctx))
+                        return [ w | (w, ww) <- M.toList (ui ^. webWindows)
+                                   , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                      ownsIt sh = null sh || cWindowId ctx `elem` sh
+                  shownIn <- shownInNow
+                  -- Off unless LEKSAH_META_LOG is set ("IDE.DebugLog").
+                  let clampLog msg = do
+                        t <- getCurrentTime
+                        metaLog $ takeWhile (/= ' ') (drop 11 (show t))
+                          <> " [" <> show (cWindowId ctx) <> "] clamp "
+                          <> T.unpack lwId <> " " <> show lid <> ": " <> msg
+                  if not (ownsIt shownIn)
+                    then do
+                      clampLog ("let go (shown in " <> show shownIn <> ") wanted " <> show mb)
+                      atomicModifyIORef' leafClampsRef (\m -> (M.delete lid m, ()))
+                      -- (and its pending check below must not act either)
+                      atomicModifyIORef' lastWantRef (\m -> (M.delete lid m, ()))
+                    else do
                     old <- atomicModifyIORef' leafClampsRef $ \m ->
                         ( maybe (M.delete lid m)
                                 (\(w', _, _) -> M.insert lid w' m) mb
@@ -584,6 +629,33 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                             (S.insert w' s, not (S.member w' s))
                         when fresh $ ccSetWindowManual cc w'
                         ccResizeWindow cc w' c r
+                        atomicModifyIORef' lastWantRef (\m -> (M.insert lid (c, r) m, ()))
+                        -- Check a second later, and resize again if tmux
+                        -- hasn't taken it.  A terminal brought back from
+                        -- the phone sends its size on a control client it
+                        -- has only just started, while the phone's is going
+                        -- away; that resize (the @if-shell@ above) has been
+                        -- seen to leave the window at the phone's size, no
+                        -- error, while a plain @resize-window@ a second later
+                        -- works.  Not for a window several leksahs share
+                        -- (grouped): its size is the smallest of theirs.
+                        void . forkIO $ do
+                            threadDelay 1000000
+                            latest <- M.lookup lid <$> readIORef lastWantRef
+                            -- Moved to another window meanwhile (a phone)?
+                            -- Then that window sizes it now.
+                            still <- ownsIt <$> shownInNow
+                            got <- ccCommand cc ("display-message -p -t " <> w'
+                                     <> " '#{window_width}x#{window_height} #{session_grouped}'")
+                            let want = T.pack (show c) <> "x" <> T.pack (show r)
+                            case got of
+                              Right (l : _) | still, latest == Just (c, r)
+                                            , [sz, "0"] <- T.words l, sz /= want -> do
+                                rr <- ccCommand cc ("resize-window -t " <> w' <> " -x " <> T.pack (show c)
+                                                    <> " -y " <> T.pack (show r))
+                                clampLog ("tmux had " <> T.unpack sz <> ", not " <> T.unpack want
+                                          <> "; resized again: " <> show rr)
+                              _ -> return ()
                 -- The plain client size stays container-sized at the global
                 -- font: a ceiling for windows no leaf currently clamps.
                 applySize :: Int -> Int -> IO ()
@@ -824,7 +896,12 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             liftIO $ do
                 i1 <- registerTerminalFocus sessionId (fireFocusReq ())
                 i2 <- registerTerminalFocus lwId (fireFocusReq ())
-                writeIORef focusRegIdsRef [(sessionId, i1), (lwId, i2)]
+                -- …and under THIS OS window's key, for a terminal moved here
+                -- ('focusTerminalPaneAfterMove').
+                let Model.WindowId osWinN = cWindowId ctx
+                    wKey = windowFocusKey lwId osWinN
+                i3 <- registerTerminalFocus wKey (fireFocusReq ())
+                writeIORef focusRegIdsRef [(sessionId, i1), (lwId, i2), (wKey, i3)]
             performEvent_ $ ffor focusReqE $ \_ ->
                 liftIO $ writeIORef pendingFocusRef True
             -- A fresh connection can take a while to bring its window/panes up —
@@ -1424,10 +1501,10 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                                       observeResize (_element_raw bodyEl) measure
                                   leafSizeD <- holdUniqDyn =<< holdDyn (0, 0) leafSizeE
                                   clampTargetD <- holdUniqDyn $
-                                      (\mbW (c, r) vis ->
-                                            if vis && c > 0 then (\w -> (w, c, r)) <$> mbW
-                                                            else Nothing)
-                                        <$> tmuxD <*> leafSizeD <*> (lrVisible <$> rectD)
+                                      (\mbW (c, r) vis here ->
+                                            if vis && here && c > 0 then (\w -> (w, c, r)) <$> mbW
+                                                                    else Nothing)
+                                        <$> tmuxD <*> leafSizeD <*> (lrVisible <$> rectD) <*> ownedHereD
                                   performEvent_ $ ffor (updated clampTargetD) $ \mb ->
                                       liftIO . void . forkIO $ clampLeaf lid mb
                               -- The view leaf's covering layer (see viewD).
@@ -1709,7 +1786,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- session/window (several leksah windows can share one session).
             readIORef ccRegIdRef >>= unregisterTerminalCC sessionId
             -- Drop this client's teardown (and kill its now-idle drain thread).
-            readIORef ccStopIdRef >>= unregisterCCStop sessionId
+            readIORef ccStopIdRef >>= unregisterCCStop lwId
             readIORef splitsRegIdRef >>= unregisterTerminalSplits sessionId
             readIORef focusRegIdsRef >>= mapM_ (uncurry unregisterTerminalFocus)
             tunnels <- atomicModifyIORef' tunnelsRef $ \m -> (M.empty, M.keys m)
@@ -2279,33 +2356,37 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
         _ <- term ^. js1 ("onBell" :: Text) (fun $ \_ _ _ -> liftIO (pcBell cbs pane))
         -- the grid IS the tmux pane's cells; the box already matches
         _ <- term ^. js2 ("resize" :: Text) w h
-        -- Keystrokes → tmux.  ccSendBytes is fire-and-forget, so no forkIO:
-        -- sending inline keeps keystroke ORDER (concurrent forks could race
-        -- for the submit lock and swap two fast keypresses).
+        -- Keystrokes and mouse reports → tmux.
         -- (LeksahMouseScale.onData = term.onData with wheel reports batched
-        -- per animation frame; see terminalMouseScaleJs.)
-        _ <- jsg ("LeksahMouseScale" :: Text) ^. js2 ("onData" :: Text) term (fun $ \_ _ args -> case args of
+        -- per animation frame, and SGR-pixel mouse reports already rescaled
+        -- into the pane's units; see terminalMouseScaleJs.)
+        --
+        -- An ASYNC callback: a sync one stops the page until leksah has
+        -- answered, which over a phone's network is a pause per scroll step
+        -- and per key (and the page's output arrives uncompressed while it
+        -- waits).  jsaddle runs each async call on a thread of its own, so
+        -- the page numbers them and they are sent to tmux in that order:
+        -- the next one due is sent as soon as it is here, and any that
+        -- arrive early wait in 'inputQ' for it.  ccSendBytes is
+        -- fire-and-forget, so sending under the MVar holds nothing up.
+        inputQ <- liftIO $ newMVar (0 :: Int, M.empty :: M.Map Int Text)
+        _ <- jsg ("LeksahMouseScale" :: Text) ^. js2 ("onData" :: Text) term (asyncFunction $ \_ _ args -> case args of
+                -- "n:data" in one string: one read from the page, not two.
                 (d : _) -> do
-                    s <- valToText d
-                    -- SGR mouse reports (ESC [ < b;x;y M/m): in SGR-pixel
-                    -- mode (DECSET 1016) xterm's coordinates are ITS CSS px,
-                    -- but the pane's pixel geometry (TIOCGWINSZ) is tmux's
-                    -- window_cell_width/height per cell — about double.
-                    -- Rescale into the pane's units (LeksahMouseScale, fed by
-                    -- the cpx: query at xterm creation): the translation tmux
-                    -- itself does for a real client, which send-keys'd input
-                    -- bypasses.  Keystrokes skip the JS round trip.
-                    s' <- if "\ESC[<" `T.isInfixOf` s
-                            then valToText =<< jsg ("LeksahMouseScale" :: Text)
-                                     ^. js2 ("rescale" :: Text) term s
-                            else return s
+                    (nT, rest) <- T.breakOn ":" <$> valToText d
+                    let n = maybe (-1) fst (either (const Nothing) Just (TR.decimal nT))
+                        s = T.drop 1 rest
                     -- Latency trace (µs-stamped, off unless the focus logger
                     -- is on): pairs with the ECHO record in the %output
                     -- write path, so a \"typing is slow\" episode shows
                     -- exactly which hop eats the time.
                     focusLog $ "[" <> T.unpack sessionId <> "] KEY pane="
-                        <> T.unpack pane <> " bytes=" <> show (T.length s')
-                    liftIO $ ccSendBytes cc pane (encodeUtf8 s')
+                        <> T.unpack pane <> " bytes=" <> show (T.length s)
+                    liftIO $ modifyMVar_ inputQ $ \(next, early) ->
+                      let go nx q = case M.lookup nx q of
+                            Just t  -> ccSendBytes cc pane (encodeUtf8 t) >> go (nx + 1) (M.delete nx q)
+                            Nothing -> return (nx, q)
+                      in go next (M.insert n s early)
                 _ -> return ())
         -- Intercept the tmux C-b prefix (when the pref is on).  Crucial for CC
         -- tabs: keystrokes here are send-keys'd into the pane, so a raw C-b never
@@ -2494,7 +2575,7 @@ renderDividers cc (cw, ch) l =
 -- visible either way — they carry every pane's always-on grey ring.
 applyPaneHighlight :: IsParentNode p => p -> Maybe PaneId -> JSM ()
 applyPaneHighlight c mbP =
-    toggleClassWhere c ".terminal-cc-hl" "data-pane" "active" ((== mbP) . Just)
+    toggleClassWhereIs c ".terminal-cc-hl" "data-pane" "active" mbP
 
 -- | Initial state sync (an attach replays nothing): current window + layouts.
 -- Pane content is replayed per-pane by 'requestReplay' when its xterm is created.

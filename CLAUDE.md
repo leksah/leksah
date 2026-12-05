@@ -295,6 +295,37 @@
 ## Web UI architecture (leksah/src/IDE/Web, the leksah library)
 - Front ends share code: `leksah-warp` (browser at http://127.0.0.1:3367/),
   `leksah-wkwebview` (macOS), `leksah-webkitgtk`.
+- **Every Warp server leksah starts goes through `IDE.Web.RemoteAccess`**
+  (`serveLeksah`, or `localGate` on a socket leksah binds itself); keep it
+  that way, because a page from that server can drive the whole IDE.
+  - The UI port is plain HTTP on 127.0.0.1 only. `localGate` also requires a
+    loopback `Host` (against DNS rebinding) and refuses any `Origin` but its
+    own (against other sites in a local browser opening the jsaddle
+    websocket).
+  - Remote access (`leksah-cmd remote enable`, which writes
+    `~/.leksah-0.17/remote-access-token` and `remote-tls/`) adds an HTTPS
+    listener on port + 1000 (4367). It is token-gated by `remoteGate`, and
+    its certificate is self-signed.
+  - The iOS/Android apps in `mobile/` pin the certificate's fingerprint from
+    the pairing URL. Their `LeksahRemote/` user agent turns on narrow mode.
+    See `mobile/README.md`.
+  - The pairing QR code (Workspace ▸ Pair a Phone…, `Widget/PairPhone.hs`)
+    holds a one-time code (`org.leksah.remote://…?leksah-pair=`), never the
+    token. The app trades it at `POST /leksah-pair` (`remoteGate`) over the
+    pinned connection. Codes live in memory, work once, and are revoked when
+    the dialog closes (2 minutes at most). The QR is drawn as an inline SVG
+    only after a risk acknowledgement. Never write it to a file, the
+    clipboard or another app, and never show its text.
+  - A page served on the HTTPS port gets its own window (`mintRemoteWindow`,
+    `_wwRemote`), never the Mac's window 0. It is left out of the session
+    file and dropped when its connection goes. The native app's warp server
+    uses `jsaddleOrWatched` so that it notices.
+- **A phone is one more OS window.** A terminal tab belongs to one window at
+  a time (`moveTabTo`); an agent card tapped on the phone moves it there.
+  Requests routed to the key window (bring, the keymap bridge) need a page
+  with no native window to claim key itself: Main.hs does this on
+  `pointerdown`/`focus` (`leksahPageTouched`). On phones, `LeksahKeyBar`
+  (`terminalKeyBarJs`) adds on-screen terminal keys.
 - **Do NOT set the WKWebView `uiDelegate`** — jsaddle-wkwebview uses it for its
   synchronous JS↔Haskell bridge. Overriding it silently breaks jsaddle, so the
   DOM/CSS never build (toolbar renders vertical, app unusable).
