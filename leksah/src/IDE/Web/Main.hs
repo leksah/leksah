@@ -117,7 +117,7 @@ import Network.Socket
         SocketType(Stream), defaultProtocol, tupleToHostAddress)
 import qualified Network.HTTP.Types as H (status200, status504)
 import qualified Network.Wai as W
-       (responseLBS, pathInfo, requestMethod, strictRequestBody)
+       (responseLBS, pathInfo, requestMethod, strictRequestBody, isSecure)
 import Network.Wai.Application.Static
        (defaultWebAppSettings, staticApp)
 import Network.Wai.Handler.Warp
@@ -146,6 +146,7 @@ import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
 import IDE.Web.WarpJSaddle (jsaddleOrWatched)
+import qualified IDE.Web.WarpJSaddle as WarpJSaddle (indexHtml)
 import IDE.Web.RemoteAccess (localGate, serveLeksah)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
@@ -2359,6 +2360,17 @@ startJSaddle p runJs jsm = do
               (addDebugMenu >> jsm >> syncPoint)
               (\req sendResponse ->
         case (W.requestMethod req, W.pathInfo req) of
+            -- A phone on the remote-access port (the only HTTPS listener):
+            -- a plain browser page, so it must load jsaddle's websocket
+            -- runtime itself.  The native windows get that injected, which
+            -- is why 'indexHtml' has no script tag, and a phone given it saw
+            -- an empty black page.
+            ("GET", []) | W.isSecure req ->
+                 sendResponse
+                    $ W.responseLBS H.status200
+                        [ ("Content-Type", "text/html; charset=utf-8")
+                        , ("Cache-Control", "no-store") ]
+                    WarpJSaddle.indexHtml
             -- Front ends that NAVIGATE to the server instead of injecting the
             -- index HTML natively (webview2) land here.
             ("GET", []) ->

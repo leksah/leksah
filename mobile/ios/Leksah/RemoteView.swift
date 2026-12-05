@@ -26,6 +26,13 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
     private let errorView = UIStackView()
     private let errorLabel = UILabel()
     private var loaded: URL?
+    // What the page is doing until the IDE is on screen: connecting, loading,
+    // starting.  (A blank black screen says nothing.)
+    private let statusView = UIStackView()
+    private let statusLabel = UILabel()
+    private let statusDetail = UILabel()
+    private var startTimer: Timer?
+    private var startedWaiting: Date?
 
     init(url: URL, server: ServerStore) {
         self.url = url
@@ -72,6 +79,7 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
         webView.addGestureRecognizer(menuTap)
 
         setUpErrorView()
+        setUpStatusView()
         load(url)
     }
 
@@ -80,6 +88,8 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
         url = newURL
         loaded = newURL
         errorView.isHidden = true
+        showStatus("Connecting to \(newURL.host ?? "leksah")…",
+                   "Checking leksah's certificate and signing in.")
         webView.load(URLRequest(url: newURL, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
@@ -133,8 +143,76 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
     }
 
     private func showError(_ text: String) {
+        hideStatus()
         errorLabel.text = text
         errorView.isHidden = false
+    }
+
+    // MARK: status
+
+    private func setUpStatusView() {
+        let spinner = UIActivityIndicatorView(style: .large)
+        spinner.color = .secondaryLabel
+        spinner.startAnimating()
+        statusLabel.font = .preferredFont(forTextStyle: .headline)
+        statusLabel.textColor = .label
+        statusLabel.textAlignment = .center
+        statusLabel.numberOfLines = 0
+        statusDetail.font = .preferredFont(forTextStyle: .footnote)
+        statusDetail.textColor = .secondaryLabel
+        statusDetail.textAlignment = .center
+        statusDetail.numberOfLines = 0
+        [spinner, statusLabel, statusDetail].forEach(statusView.addArrangedSubview)
+        statusView.axis = .vertical
+        statusView.spacing = 12
+        statusView.isHidden = true
+        statusView.isUserInteractionEnabled = false
+        statusView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(statusView)
+        NSLayoutConstraint.activate([
+            statusView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            statusView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.85),
+        ])
+    }
+
+    private func showStatus(_ title: String, _ detail: String) {
+        statusLabel.text = title
+        statusDetail.text = detail
+        statusView.isHidden = false
+        view.bringSubviewToFront(statusView)
+    }
+
+    private func hideStatus() {
+        statusView.isHidden = true
+        startTimer?.invalidate()
+        startTimer = nil
+    }
+
+    // The page has loaded; leksah builds the IDE into it over the websocket.
+    // Poll until something is in the body.  If nothing comes, say so rather
+    // than leave a blank screen.
+    private func waitForIDE() {
+        showStatus("Starting the IDE…", "The page has loaded; leksah is building the IDE in it.")
+        startedWaiting = Date()
+        startTimer?.invalidate()
+        startTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.webView.evaluateJavaScript("document.body ? document.body.childElementCount : 0") { r, _ in
+                if let n = r as? Int, n > 0 {
+                    self.hideStatus()
+                    self.errorView.isHidden = true
+                } else if let t0 = self.startedWaiting, Date().timeIntervalSince(t0) > 30,
+                          self.errorView.isHidden {
+                    // Keep polling: if the IDE turns up after all, the error goes.
+                    self.errorLabel.text = "leksah's page loaded, but the IDE has not started. "
+                        + "The leksah on the Mac may be too old to serve phones: update and restart it, "
+                        + "then tap Retry."
+                    self.errorView.isHidden = false
+                    self.statusView.isHidden = true
+                }
+            }
+        }
     }
 
     // MARK: WKNavigationDelegate
@@ -162,6 +240,14 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
             return
         }
         decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didCommit nav: WKNavigation!) {
+        showStatus("Loading leksah…", "Signed in. Fetching leksah's page.")
+    }
+
+    func webView(_ webView: WKWebView, didFinish nav: WKNavigation!) {
+        waitForIDE()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation nav: WKNavigation!,

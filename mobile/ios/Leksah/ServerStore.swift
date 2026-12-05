@@ -9,8 +9,9 @@ final class ServerStore: ObservableObject {
     @Published var showingConnect = false
     // Why the connect screen came back, if it was not the user's choice.
     @Published var problem: String?
-    // A pairing code is being traded for the token.
+    // A pairing code is being traded for the token: with which host.
     @Published private(set) var redeeming = false
+    @Published private(set) var redeemingHost: String?
 
     private static let account = "pairing-url"
     private static let service = Bundle.main.bundleIdentifier ?? "org.leksah.remote"
@@ -98,6 +99,7 @@ final class ServerStore: ObservableObject {
 
     private func redeem(_ link: (endpoint: URL, code: String, pin: String, host: String, port: Int?)) {
         redeeming = true
+        redeemingHost = link.host
         problem = nil
         var req = URLRequest(url: link.endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         req.httpMethod = "POST"
@@ -111,6 +113,7 @@ final class ServerStore: ObservableObject {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async {
                 self.redeeming = false
+                self.redeemingHost = nil
                 var comps = URLComponents()
                 comps.scheme = "https"
                 comps.host = link.host

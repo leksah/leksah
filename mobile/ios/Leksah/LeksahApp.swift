@@ -35,7 +35,11 @@ struct RootView: View {
     @EnvironmentObject var server: ServerStore
 
     var body: some View {
-        if let url = server.pairingURL, !server.showingConnect {
+        if server.redeeming {
+            // Trading a scanned pairing code for the token (ServerStore).
+            StatusView(title: "Pairing with \(server.redeemingHost ?? "leksah")…",
+                       detail: "Checking leksah's certificate and exchanging the one-time code.")
+        } else if let url = server.pairingURL, !server.showingConnect {
             RemoteView(url: url)
                 .id(url)
                 .ignoresSafeArea(.container, edges: .bottom)
@@ -43,5 +47,23 @@ struct RootView: View {
         } else {
             ConnectView()
         }
+    }
+}
+
+// A spinner and what is happening, on leksah's background colour.
+struct StatusView: View {
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ProgressView().controlSize(.large)
+            Text(title).font(.headline)
+            Text(detail).font(.footnote).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.12, green: 0.12, blue: 0.13))
     }
 }

@@ -30,6 +30,7 @@ module IDE.Web.WarpJSaddle
   () where
 #else
   ( jsaddleOrWatched
+  , indexHtml
   ) where
 
 
