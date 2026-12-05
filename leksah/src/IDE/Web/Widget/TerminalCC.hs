@@ -572,6 +572,16 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- set-option round trip runs once per window, not once per
             -- resize step (a divider drag is a storm of clamp updates).
             manualWinsRef <- liftIO $ newIORef (S.empty :: S.Set WindowId)
+            -- Is this leksah window shown in THIS OS window (or nowhere yet)?
+            -- A copy left behind when it moves to another window (a phone)
+            -- must not size tmux ('clampLeaf' lets go), and when it comes
+            -- back it must size tmux again even though its own measurements
+            -- haven't changed: the other window has sized it meanwhile.
+            -- Part of each leaf's clamp target, so a return re-clamps.
+            ownedHereD <- holdUniqDyn $ ffor (cUi ctx) $ \ui ->
+                let shownIn = [ w | (w, ww) <- M.toList (ui ^. webWindows)
+                                  , LeksahWinKey lwId `elem` _wwWide0 ww ]
+                in null shownIn || cWindowId ctx `elem` shownIn
             let clampLeaf :: LeafId -> Maybe (WindowId, Int, Int) -> IO ()
                 clampLeaf lid mb = withMVar clampLock $ \_ -> do
                   -- A leksah window that has moved to another OS window
@@ -1449,10 +1459,10 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                                       observeResize (_element_raw bodyEl) measure
                                   leafSizeD <- holdUniqDyn =<< holdDyn (0, 0) leafSizeE
                                   clampTargetD <- holdUniqDyn $
-                                      (\mbW (c, r) vis ->
-                                            if vis && c > 0 then (\w -> (w, c, r)) <$> mbW
-                                                            else Nothing)
-                                        <$> tmuxD <*> leafSizeD <*> (lrVisible <$> rectD)
+                                      (\mbW (c, r) vis here ->
+                                            if vis && here && c > 0 then (\w -> (w, c, r)) <$> mbW
+                                                                    else Nothing)
+                                        <$> tmuxD <*> leafSizeD <*> (lrVisible <$> rectD) <*> ownedHereD
                                   performEvent_ $ ffor (updated clampTargetD) $ \mb ->
                                       liftIO . void . forkIO $ clampLeaf lid mb
                               -- The view leaf's covering layer (see viewD).
