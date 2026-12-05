@@ -33,6 +33,7 @@ module IDE.Web.TerminalInput
   , registerTerminalFocus
   , unregisterTerminalFocus
   , focusTerminalPane
+  , focusTerminalPaneAfterMove
   , selectSplitActiveTerminal
   , setActiveTerminal
   , isActiveTerminal
@@ -49,7 +50,7 @@ module IDE.Web.TerminalInput
   , dispatchTmuxPrefix
   ) where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Exception (SomeException, catch)
 import Control.Monad (forM_, void, unless, when)
 import Data.ByteString (ByteString)
@@ -312,6 +313,20 @@ focusTerminalPane n =
   lookupKeyed focusRegistry n >>= \case
     Just act -> act `catch` \(_ :: SomeException) -> return ()
     Nothing  -> atomicModifyIORef' pendingFocusKeys $ \m -> (M.insert n () m, ())
+
+-- | 'focusTerminalPane' for a terminal that is moving to another OS window
+-- (a cross-window flipper click): the widget registered for @n@ now is the
+-- OLD window's, on its way out, so the request is left pending for the new
+-- widget to take when it registers.  If the new one registered first after
+-- all, the request is handed to it after a moment instead, so it is never
+-- left pending to steal the focus at some later remount.
+focusTerminalPaneAfterMove :: Text -> IO ()
+focusTerminalPaneAfterMove n = do
+  atomicModifyIORef' pendingFocusKeys $ \m -> (M.insert n () m, ())
+  void . forkIO $ do
+    threadDelay 1500000
+    still <- atomicModifyIORef' pendingFocusKeys $ \m -> (M.delete n m, M.member n m)
+    when still $ focusTerminalPane n
 
 -- | Select the active terminal's Nth split (1-based, layout order) through
 -- its registered selector.  'False' = the active terminal has none (classic

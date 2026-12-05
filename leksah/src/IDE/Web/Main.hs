@@ -294,7 +294,7 @@ import IDE.Web.TerminalInput
        (setActiveTerminal, setActiveConvertible, setActiveViewSplit,
         setActiveSplitWindow,
         selectSplitActiveTerminal, focusTerminalPane, dispatchTmuxPrefix,
-        getActiveTerminal, stopCCFor)
+        getActiveTerminal, stopCCFor, focusTerminalPaneAfterMove)
 import IDE.Web.SnapRequest (SnapReq(..))
 import IDE.Web.TmuxServer
        (TmuxServer(..), serverOfTabKey, rawTmuxId, qualifyTmuxId, tmuxOutOn, tmuxCmdOn,
@@ -4125,6 +4125,24 @@ terminalKeyBarJs = T.unlines
   , "    var ta = term.textarea;"
   , "    if (ta) ta.addEventListener('focus', function(){ last = term; update(); });"
   , "    if (term.element) term.element.addEventListener('pointerdown', function(){ last = term; }, true);"
+  , "    // A tap on the terminal brings up the keyboard, as in Termius and Blink"
+  , "    // (a drag scrolls instead).  On touchend: iOS shows the keyboard only for"
+  , "    // a focus() made inside the tap itself."
+  , "    if (touch && term.element) {"
+  , "      var x0 = 0, y0 = 0, moved = false;"
+  , "      term.element.addEventListener('touchstart', function(e){"
+  , "        var t = e.touches[0]; x0 = t.clientX; y0 = t.clientY; moved = e.touches.length > 1;"
+  , "      }, { passive: true });"
+  , "      term.element.addEventListener('touchmove', function(e){"
+  , "        var t = e.touches[0];"
+  , "        if (Math.abs(t.clientX - x0) > 10 || Math.abs(t.clientY - y0) > 10) moved = true;"
+  , "      }, { passive: true });"
+  , "      term.element.addEventListener('touchend', function(){"
+  , "        last = term;"
+  , "        if (!moved && !(term.textarea && document.activeElement === term.textarea)) term.focus();"
+  , "        setTimeout(update, 300);"
+  , "      });"
+  , "    }"
   , "  }"
   , "  var ctrlMap = { '@':0, ' ':0, '[':27, '\\\\':28, ']':29, '^':30, '_':31, '?':127 };"
   , "  function filter(term, d){"
@@ -4237,7 +4255,14 @@ terminalKeyBarJs = T.unlines
   , "    document.addEventListener('focusout', function(){ setTimeout(update, 100); });"
   , "    setInterval(update, 700);"
   , "  }"
-  , "  return { register: register, filter: filter, update: update };"
+  , "  // For diagnosis (leksah-cmd js eval 'JSON.stringify(LeksahKeyBar.state())')."
+  , "  function state(){"
+  , "    return { touch: touch, terms: terms.length, visible: terms.filter(visible).length,"
+  , "             target: !!target(), narrow: root.classList.contains('leksah-narrow'),"
+  , "             shown: root.classList.contains('leksah-keybar'), built: !!bar,"
+  , "             keyboard: keyboardUp() };"
+  , "  }"
+  , "  return { register: register, filter: filter, update: update, state: state };"
   , "})();"
   ]
 
@@ -8866,6 +8891,13 @@ main showMenubar macTitlebar wid ctx = mdo
             -- The live preview may have walked the item's old window over
             -- this one; the item is HERE now, so come back to the front.
             liftIO $ requestRaiseWindow (let WindowId me = wid in me)
+            -- …and give it the keyboard, once its terminal has mounted here.
+            let movedLw = case fi of
+                  FlipPane s w _ -> fst <$> flipPaneLeaf lws tree s w
+                  FlipTab (LeksahWinKey n') -> Just n'
+                  FlipView n' _ -> Just n'
+                  _ -> Nothing
+            liftIO $ mapM_ focusTerminalPaneAfterMove movedLw
           else do
             wlog wid ("crossFlip commit -> raise window " <> show n)
             liftIO $ requestRaiseWindow n
