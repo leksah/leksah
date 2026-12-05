@@ -53,8 +53,12 @@ import Network.Wai (Application, Response)
 import qualified Network.Wai as W
 import Network.Wai.Handler.WebSockets (websocketsOr)
 import Network.WebSockets
-       (ConnectionOptions, Connection, DataMessage(..), ServerApp, acceptRequest,
+       (ConnectionOptions(..), Connection, DataMessage(..), ServerApp, acceptRequest,
         receiveDataMessage, sendPing, sendTextData)
+import Control.Concurrent (ThreadId)
+import Data.IORef (IORef)
+import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
+import System.IO.Unsafe (unsafePerformIO)
 
 import Language.Javascript.JSaddle (askJSM)
 import Language.Javascript.JSaddle.Run (runJavaScript)
@@ -63,7 +67,8 @@ import Language.Javascript.JSaddle.Types (Batch, JSM, JSContextRef(..))
 import IDE.Web.WindowScope (ConnectionGone(..), connectionClosed)
 
 jsaddleOrWatched :: ConnectionOptions -> JSM () -> Application -> IO Application
-jsaddleOrWatched opts entryPoint otherApp = do
+jsaddleOrWatched opts0 entryPoint otherApp = do
+    let opts = opts0 { connectionOnPong = connectionOnPong opts0 >> notePong }
     syncHandlers <- newIORef M.empty
     asyncHandlers <- newIORef M.empty
     let wsApp :: ServerApp
@@ -116,19 +121,33 @@ jsaddleOrWatched opts entryPoint otherApp = do
         -- a ping every 3s failing.  (jsaddle-warp: pings only, every 10s and
         -- only after the build; a cleanly closed peer can keep accepting
         -- pings for a while — a reload took 20s to be noticed.)
+        -- Gone when the socket closes, or when pings go unanswered for
+        -- 'pongTimeout': a phone that vanished (out of range, its battery,
+        -- the Mac asleep) leaves a socket that is still "open" for minutes,
+        -- and a frame waiting on it would hold the frame lock every window
+        -- shares.  (Pongs are seen on the reader thread: 'notePong'.)
         waitTillClosed :: Connection -> IO ()
         waitTillClosed conn = do
             gone <- newEmptyMVar
+            heard <- newIORef =<< getCurrentTime
             let done = void (tryPutMVar gone ())
-            r <- forkIO $ (ignore `handle` forever (void (receiveDataMessage conn))) >> done
-            p <- forkIO $ (ignore `handle` ping (1 :: Int)) >> done
+            r <- forkIO $ do
+                me <- myThreadId
+                atomicModifyIORef' pongClocks (\m -> (M.insert me heard m, ()))
+                (ignore `handle` forever (void (receiveDataMessage conn) >> touch heard)) >> done
+            p <- forkIO $ (ignore `handle` ping heard (1 :: Int)) >> done
             readMVar gone
+            atomicModifyIORef' pongClocks (\m -> (M.delete r m, ()))
             killThread r >> killThread p
           where
-            ping i = do
+            touch heard = getCurrentTime >>= writeIORef heard
+            ping heard i = do
                 threadDelay (3 * 1000 * 1000)
-                sendPing conn (T.pack $ show i)
-                ping (i + 1)
+                now <- getCurrentTime
+                quiet <- diffUTCTime now <$> readIORef heard
+                if quiet > pongTimeout then return () else do
+                    sendPing conn (T.pack $ show i)
+                    ping heard (i + 1)
 
         ignore :: SomeException -> IO ()
         ignore e = case fromException e of
@@ -191,4 +210,25 @@ withBatchSender send action = do
         sender = forever $ atomically (takeTMVar pending) >>= send
     bracket (forkIO (sender `catch` \(_ :: SomeException) -> return ())) killThread $ \_ ->
         action publish
+
+-- | How long a connection may go without answering a ping (or sending
+-- anything) before it counts as gone.
+pongTimeout :: Fractional a => a
+pongTimeout = 20
+
+-- | Each watched connection's reader thread, with when it last heard from
+-- the browser.  A pong is handled inside 'receiveDataMessage' on that
+-- thread, and websockets' 'connectionOnPong' has no connection argument, so
+-- the thread is how 'notePong' finds the right clock.
+{-# NOINLINE pongClocks #-}
+pongClocks :: IORef (M.Map ThreadId (IORef UTCTime))
+pongClocks = unsafePerformIO (newIORef M.empty)
+
+notePong :: IO ()
+notePong = do
+    me <- myThreadId
+    mc <- M.lookup me <$> readIORef pongClocks
+    case mc of
+        Nothing -> return ()
+        Just c  -> getCurrentTime >>= writeIORef c
 #endif

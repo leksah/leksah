@@ -146,7 +146,6 @@ import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
 import IDE.Web.WarpJSaddle (jsaddleOrWatched)
-import qualified IDE.Web.WarpJSaddle as WarpJSaddle (indexHtml)
 import IDE.Web.RemoteAccess (localGate, serveLeksah)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
@@ -1511,6 +1510,55 @@ mintRemoteWindow app = do
        & activeWindow ?~ wid
   return wid
 
+-- | The window for a phone's connection: the one it had before ('prevRemote',
+-- kept in the page's localStorage), if leksah still has it, else a new one.
+-- So a phone that went to another app, or to sleep, comes back to its own
+-- window, terminals and all.  Each claim gets a new generation: the old
+-- connection's 'remoteWindowGone' (often noticed AFTER the new one claims
+-- the window) then leaves the window alone.
+claimRemoteWindow :: App -> Maybe WindowId -> IO (WindowId, Int)
+claimRemoteWindow app prev = do
+  ui <- readCell (appUi app)
+  wid <- case prev of
+    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww -> do
+      modifyCell (appUi app) (activeWindow ?~ w)
+      return w
+    _ -> mintRemoteWindow app
+  gen <- atomicModifyIORef' remoteGensRef $ \m ->
+    let g = maybe 0 (+ 1) (M.lookup wid m) in (M.insert wid g m, g)
+  return (wid, gen)
+
+-- | Generation of each remote window's latest connection ('claimRemoteWindow').
+{-# NOINLINE remoteGensRef #-}
+remoteGensRef :: IORef (Map WindowId Int)
+remoteGensRef = unsafePerformIO (newIORef M.empty)
+
+-- | How long a phone's window waits for the phone to come back, in seconds.
+remoteWindowGrace :: Int
+remoteWindowGrace = 10 * 60
+
+-- | Connection generation @gen@ of remote window @wid@ has gone.  The window
+-- stops being the key window at once (requests routed there would reach no
+-- one), and is dropped after 'remoteWindowGrace' unless the phone has come
+-- back to it by then.  (Its terminals' control clients have already gone with
+-- the connection's scope; the Mac can take any of its terminals back
+-- meanwhile, as from any window.)
+remoteWindowGone :: App -> WindowId -> Int -> IO ()
+remoteWindowGone app wid gen = do
+  latest <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
+  when latest $ do
+    modifyCell (appUi app) $ \ui -> case ui ^. activeWindow of
+      Just a | a == wid ->
+        let others = [ w | (w, ww) <- M.toList (ui ^. webWindows), w /= wid, not (_wwRemote ww) ]
+        in ui & activeWindow .~ (listToMaybe others <|> Just wid)
+      _ -> ui
+    void . forkIO $ do
+      threadDelay (remoteWindowGrace * 1000000)
+      still <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
+      when still $ do
+        atomicModifyIORef' remoteGensRef (\m -> (M.delete wid m, ()))
+        dropRemoteWindow app wid
+
 -- | A remote window's connection has gone: forget the window.  Its terminals
 -- are put back on a remaining window by 'syncLwTabs' (their tmux sessions
 -- live on).
@@ -1844,9 +1892,16 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- HTTP, and native windows are not served over the network at all).
   remote <- (== ("https:" :: Text)) <$> (valToText =<< eval ("location.protocol" :: Text))
 #endif
-  wid <- liftIO $ if remote
-    then mintRemoteWindow app
-    else maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+  -- A phone coming back (from another app, from sleep, after a restart of
+  -- its page) asks for the window it had: see 'claimRemoteWindow'.
+  prevRemote <- if not remote then return Nothing else
+    fmap WindowId . readMaybe . T.unpack
+      <$> (valToText =<< eval ("localStorage.getItem('leksahRemoteWindow') || ''" :: Text))
+  (wid, remoteGen) <- liftIO $ if remote
+    then claimRemoteWindow app prevRemote
+    else (\w -> (w, 0)) <$> maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+  when remote . void . eval $ "localStorage.setItem('leksahRemoteWindow', '"
+    <> T.pack (show (case wid of WindowId n -> n)) <> "')"
   -- A phone served by the Mac app has neither the Mac's native menu bar nor
   -- its title bar: it gets the web menu (☰), and no room is left for the
   -- traffic-light buttons.
@@ -2119,8 +2174,9 @@ jsMain showMenubar macTitlebar mbWid app = do
       -- …until it closes: process-wide JS must not keep evaluating into a
       -- page that is gone.
       liftIO $ onCurrentScopeClose unregister
-      -- A phone's window goes with its connection ('dropRemoteWindow').
-      when remote . liftIO . onCurrentScopeClose $ dropRemoteWindow app wid
+      -- A phone's window outlives its connection for a while
+      -- ('remoteWindowGone'), so it can come back to it.
+      when remote . liftIO . onCurrentScopeClose $ remoteWindowGone app wid remoteGen
       wlog wid "network attached"
       pb <- getPostBuild
       -- Leave the start-up state (commands gate on it).
@@ -2362,7 +2418,7 @@ startJSaddle p runJs jsm = do
                     $ W.responseLBS H.status200
                         [ ("Content-Type", "text/html; charset=utf-8")
                         , ("Cache-Control", "no-store") ]
-                    WarpJSaddle.indexHtml
+                    (LBS.fromStrict remoteIndexHtml)
             -- Front ends that NAVIGATE to the server instead of injecting the
             -- index HTML natively (webview2) land here.
             ("GET", []) ->
@@ -2399,6 +2455,120 @@ startJSaddle p runJs jsm = do
   when ghciMode $ registerGhciCleanupNamed "jsaddle-warp-server" (killThread warpTid)
   metaLog $ "boot: startJSaddle server up on port " <> show actualPort <> ", handing to front end"
   runJs indexHtml ("http://127.0.0.1:" <> encodeUtf8 (T.pack $ show actualPort)) jsm
+
+-- | The page a phone gets (the HTTPS remote-access port): the browser index
+-- page ('IDE.Web.WarpJSaddle.indexHtml', which loads jsaddle.js) with
+-- 'reconnectJs' first.
+remoteIndexHtml :: ByteString
+remoteIndexHtml = encodeUtf8 $ T.unlines
+  [ "<!DOCTYPE html>"
+  , "<html>"
+  , "<head>"
+  , "<meta charset=\"utf-8\">"
+  , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no\">"
+  , "<title>Leksah</title>"
+  , "<script>" <> reconnectJs <> "</script>"
+  , "</head>"
+  , "<body>"
+  , "</body>"
+  , "<script src=\"/jsaddle.js\"></script>"
+  , "</html>"
+  ]
+
+-- | Keeps a phone's page connected through restarts, sleep and app switches.
+-- jsaddle.js reconnects only on an error, and its reload-on-restart needs
+-- debugWrapper, which the native app's server doesn't run, so:
+--
+-- * every websocket the page opens is watched: once an open one closes, a
+--   banner says so, the server is polled, and the page reloads when it
+--   answers (a 403 reloads too, so the app's handling of a refused phone
+--   takes over);
+-- * when the page is hidden (another app, the phone locking) it hangs up
+--   cleanly, and reloads when shown again: leksah keeps its window for it
+--   ('claimRemoteWindow');
+-- * a connection can die silently (the Mac asleep): when nothing has come
+--   for 15 s, the page checks the server answers, and reconnects if not.
+reconnectJs :: Text
+reconnectJs = T.unlines
+  [ "(function(){"
+  , "  var Native = window.WebSocket, socks = [], reloading = false, suspended = false;"
+  , "  var lastHeard = Date.now();"
+  , "  function banner(text){"
+  , "    var d = document.getElementById('leksah-reconnect');"
+  , "    if (!d) {"
+  , "      d = document.createElement('div');"
+  , "      d.id = 'leksah-reconnect';"
+  , "      d.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:2147483647;' +"
+  , "        'padding:8px 14px;border-radius:8px;background:rgba(40,40,44,.95);color:#ddd;' +"
+  , "        'font:14px -apple-system,system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.5)';"
+  , "      (document.body || document.documentElement).appendChild(d);"
+  , "    }"
+  , "    d.textContent = text;"
+  , "  }"
+  , "  function closeAll(){"
+  , "    socks.forEach(function(ws){ try { ws.close(); } catch (e) {} });"
+  , "    socks = [];"
+  , "  }"
+  , "  function probe(timeoutMs){"
+  , "    var ctl = window.AbortController ? new AbortController() : null;"
+  , "    var t = ctl ? setTimeout(function(){ ctl.abort(); }, timeoutMs) : null;"
+  , "    return fetch('/', { cache: 'no-store', credentials: 'same-origin', signal: ctl ? ctl.signal : undefined })"
+  , "      .then(function(r){ clearTimeout(t); return r; },"
+  , "            function(e){ clearTimeout(t); throw e; });"
+  , "  }"
+  , "  function waitAndReload(){"
+  , "    if (reloading || suspended) return;"
+  , "    reloading = true;"
+  , "    closeAll();"
+  , "    banner('Reconnecting to leksah…');"
+  , "    var tries = 0;"
+  , "    (function poll(){"
+  , "      if (suspended) return;"
+  , "      probe(5000)"
+  , "        .then(function(r){ if (r.ok || r.status === 403) location.reload(); else setTimeout(poll, 1500); })"
+  , "        .catch(function(){ setTimeout(poll, Math.min(5000, 1000 + 500 * tries++)); });"
+  , "    })();"
+  , "  }"
+  , "  function Watched(url, protocols){"
+  , "    var ws = protocols === undefined ? new Native(url) : new Native(url, protocols);"
+  , "    var opened = false;"
+  , "    socks.push(ws);"
+  , "    ws.addEventListener('open', function(){ opened = true; lastHeard = Date.now(); });"
+  , "    ws.addEventListener('message', function(){ lastHeard = Date.now(); });"
+  , "    ws.addEventListener('close', function(){"
+  , "      socks = socks.filter(function(s){ return s !== ws; });"
+  , "      if (opened) waitAndReload();"
+  , "    });"
+  , "    return ws;"
+  , "  }"
+  , "  Watched.prototype = Native.prototype;"
+  , "  ['CONNECTING','OPEN','CLOSING','CLOSED'].forEach(function(k){ Watched[k] = Native[k]; });"
+  , "  window.WebSocket = Watched;"
+  , "  // Going away (another app, the phone locking): hang up cleanly, so leksah"
+  , "  // isn't left waiting on a page that can't answer, and keeps this window"
+  , "  // for when it comes back."
+  , "  window.__leksahSuspend = function(){"
+  , "    if (suspended) return;"
+  , "    suspended = true;"
+  , "    closeAll();"
+  , "  };"
+  , "  window.__leksahResume = function(){"
+  , "    if (suspended || reloading) { banner('Reconnecting to leksah…'); location.reload(); }"
+  , "  };"
+  , "  document.addEventListener('visibilitychange', function(){"
+  , "    if (document.hidden) window.__leksahSuspend(); else window.__leksahResume();"
+  , "  });"
+  , "  window.addEventListener('pagehide', function(){ window.__leksahSuspend(); });"
+  , "  // A connection can die without a word (the Mac asleep, the network gone):"
+  , "  // if nothing has come from leksah for a while, check that it answers."
+  , "  setInterval(function(){"
+  , "    if (suspended || reloading || document.hidden) return;"
+  , "    if (Date.now() - lastHeard < 15000) return;"
+  , "    probe(5000).then(function(r){ if (r.ok) lastHeard = Date.now(); else waitAndReload(); },"
+  , "                     function(){ waitAndReload(); });"
+  , "  }, 5000);"
+  , "})();"
+  ]
 
 debugJSaddle :: Int -> JSM () -> IO ()
 debugJSaddle p f = do

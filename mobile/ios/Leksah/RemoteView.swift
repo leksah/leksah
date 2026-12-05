@@ -81,6 +81,32 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
         setUpErrorView()
         setUpStatusView()
         load(url)
+
+        // Another app, or the phone locking: hang up cleanly (leksah keeps
+        // this phone's window for it), and reconnect on coming back.  The
+        // page does the same on visibilitychange; this makes sure of it.
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(wentAway),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(cameBack),
+                       name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    private var away = false
+
+    @objc private func wentAway() {
+        away = true
+        webView.evaluateJavaScript("window.__leksahSuspend && window.__leksahSuspend()")
+    }
+
+    @objc private func cameBack() {
+        guard away else { return }
+        away = false
+        // Load it again from the start (the page may also be reloading
+        // itself; this navigation replaces that one).  leksah gives the
+        // phone its window back.
+        reload()
+        showStatus("Reconnecting to \(url.host ?? "leksah")…", "Getting this phone's leksah window back.")
     }
 
     func load(_ newURL: URL) {

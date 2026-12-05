@@ -116,8 +116,15 @@ computer.
 The phone gets its own leksah window, like a second window on the Mac. Tap
 an agent's card, or pick a terminal in the flipper, and that terminal moves
 to the phone; pick it on the Mac and it moves back. A terminal is on one
-screen at a time, sized for that screen. When the phone disconnects, its
-terminals go back to a window on the Mac.
+screen at a time, sized for that screen.
+
+- **Switching apps, locking the phone:** the app hangs up, and reconnects
+  when you come back. leksah keeps the phone's window, terminals and all,
+  for 10 minutes. After that its terminals go back to a window on the Mac.
+- **leksah restarting, the Mac asleep, the network gone:** a banner says
+  "Reconnecting to leksah…", and the page reloads when leksah answers again.
+  leksah, for its part, gives up on a phone that stops answering its pings
+  for 20 seconds, rather than wait for it.
 
 While a terminal is on screen, a key bar at the bottom has the keys a phone
 keyboard lacks: show/hide the keyboard, Esc, Tab, a sticky Ctrl (it applies
