@@ -138,7 +138,7 @@ import Clay
         FontFaceSrc(..))
 
 import Language.Javascript.JSaddle
-       (JSM, eval, syncPoint, jsg, js, js0, js1, js2, js3, js4, jss, fun, valToText, valToBool, valToNumber, liftJSM, runJSM)
+       (JSM, eval, syncPoint, jsg, js, js0, js1, js2, js3, js4, jss, fun, asyncFunction, valToText, valToBool, valToNumber, liftJSM, runJSM)
 import IDE.Web.Dom (focusElement)
 #if defined(ghcjs_HOST_OS)
 -- Under the JS backend jsaddle-warp is a base-only shim whose `run` executes
@@ -7244,8 +7244,10 @@ main showMenubar macTitlebar wid ctx = mdo
   (pageTouchedE, firePageTouched) <- newTriggerEvent
   liftJSM $ do
     w <- jsg ("window" :: Text)
+    -- Asynchronous: it fires on every press, and nothing waits for it (a
+    -- synchronous callback is a blocking round trip on a phone).
     void $ w ^. jss ("leksahPageTouched" :: Text)
-      (fun $ \_ _ _ -> liftIO (firePageTouched ()))
+      (asyncFunction $ \_ _ _ -> liftIO (firePageTouched ()))
     void $ eval ("if (!window.__leksahTouchHook) { window.__leksahTouchHook = true;"
       <> " var t = function(){ window.leksahPageTouched && window.leksahPageTouched(); };"
       <> " window.addEventListener('pointerdown', t, true);"
@@ -11762,13 +11764,17 @@ main showMenubar macTitlebar wid ctx = mdo
                     focusLog ("[" <> show wid <> "] JS leksahListActivate " <> T.unpack pane)
                     liftIO (fireListActivate pane)
                 _ -> return ())
-        _ <- w ^. jss ("leksahFocusTab" :: Text) (fun $ \_ _ args -> case args of
+        -- These two are asynchronous: JS gets nothing back from them and
+        -- doesn't need them done before it goes on, and they fire on
+        -- ordinary use (a focus change, terminal output), where a
+        -- synchronous callback is a blocking round trip on a phone.
+        _ <- w ^. jss ("leksahFocusTab" :: Text) (asyncFunction $ \_ _ args -> case args of
                 (kV:_) -> do
                     k <- valToText kV
                     focusLog ("[" <> show wid <> "] JS leksahFocusTab (focusin) " <> T.unpack k)
                     liftIO (fireFocusTab k)
                 _ -> return ())
-        _ <- w ^. jss ("leksahTermActivity" :: Text) (fun $ \_ _ _ -> liftIO (fireTermActivity ()))
+        _ <- w ^. jss ("leksahTermActivity" :: Text) (asyncFunction $ \_ _ _ -> liftIO (fireTermActivity ()))
         -- ⌘-drag pane move (leafDragJs): peek a hovered wide0 tab / the one
         -- drop-or-cancel payload.  Per-window globals — the gesture happens
         -- entirely inside one OS window.

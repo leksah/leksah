@@ -25,7 +25,7 @@ import GHCJS.DOM (currentDocumentUnchecked)
 import GHCJS.DOM.Types (EventTarget(..), Node(..), uncheckedCastTo)
 import GHCJS.DOM.Node (contains)
 import qualified GHCJS.DOM.Event as Event (getTargetUnchecked)
-import GHCJS.DOM.EventM (event, onSync)
+import GHCJS.DOM.EventM (event, onAsync)
 import GHCJS.DOM.GlobalEventHandlers (mouseDown)
 
 import Control.Monad.IO.Class (liftIO)
@@ -139,8 +139,13 @@ menubarFor menus = mdo
                , leftmost (map (\(_, _, m) -> m) results) )
 
   -- A mousedown anywhere outside the menubar closes the open menu.
+  -- Asynchronous: this listener is on the whole document, always, and a
+  -- synchronous one froze a remote page (a phone) for a blocking round trip
+  -- or more on EVERY press — the page waits while it is answered, and the
+  -- 'contains' below is a question back to the page.  It never prevents
+  -- the default, so nothing needs the page to wait.
   doc <- currentDocumentUnchecked
-  outsideE <- wrapDomEventMaybe doc (`onSync` mouseDown) $ do
+  outsideE <- wrapDomEventMaybe doc (`onAsync` mouseDown) $ do
     t <- event >>= Event.getTargetUnchecked
     bool (Just ()) Nothing <$> contains (_element_raw bar) (Just (uncheckedCastTo Node t))
 
