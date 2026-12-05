@@ -4755,7 +4755,11 @@ terminalLinksJs = T.unlines
   , "    if (rid !== shownRid || !tip) return;"
   , "    if (text && text.length){ tip.innerHTML = fmtTip(text); } else { hideTip(); }"
   , "  }"
+  -- (paths: an array, or the paths one per line in a single string — how
+  -- Haskell sends them: an array of ~10,000 paths is a jsaddle command, and
+  -- later a free, per path.)
   , "  function setProjectFiles(paths){"
+  , "    if (typeof paths === 'string') paths = paths ? paths.split('\\n') : [];"
   , "    byBase = new Map();"
   , "    for (var i=0;i<paths.length;i++){"
   , "      var p = paths[i];"
@@ -10081,11 +10085,17 @@ main showMenubar macTitlebar wid ctx = mdo
             , tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
         \(dirs, h, i) -> liftIO . void . forkIO $
             enumerateWorkspaceFiles h i dirs >>= fireWsFiles
-    workspaceFilesD <- holdDyn [] wsFilesE
+    workspaceFilesD <- holdUniqDyn =<< holdDyn [] wsFilesE
     -- Keep the terminal link provider's project-file index in sync, so terminal
-    -- output only turns real project files into Ctrl-clickable links.
+    -- output only turns real project files into Ctrl-clickable links.  Only
+    -- when the set CHANGES (it is re-enumerated on every build of this widget
+    -- and every refresh), and as ONE string, a path a line: as a list it was
+    -- a jsaddle command per path and a free per path — ~22,000 commands and
+    -- 1.5 MB for a workspace with haskell.nix in it, which a phone paid for
+    -- over Wi-Fi each time.
     performEvent_ $ ffor (updated workspaceFilesD) $ \files ->
-        liftJSM . void $ jsg ("LeksahTermLinks" :: Text) ^. js1 ("setProjectFiles" :: Text) files
+        liftJSM . void $ jsg ("LeksahTermLinks" :: Text) ^. js1 ("setProjectFiles" :: Text)
+          (T.intercalate "\n" (map T.pack files))
     -- Drive the provider on/off from the "Clickable file paths…" preference: when
     -- off it claims no links, leaving OSC 8 hyperlinks in the output unobstructed.
     termLinksEnabledD <- holdUniqDyn (tcFileLinks . cfgTerminal <$> prefsD)
