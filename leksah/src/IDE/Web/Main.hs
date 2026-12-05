@@ -2146,7 +2146,7 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- frame-thread IO is supposed to be total.  The message arrives ready to
   -- log ("FRAME ABORTED …" / "WINDOW BUILD FAILED …"), tagged here with the
   -- window it belongs to.
-  mainWidgetWithCssGuarded scope
+  mainWidgetWithCssGuarded scope remote
       (\msg -> do
           wlog wid msg
           appNote app (T.pack msg <> " — please report this."))
@@ -4356,8 +4356,8 @@ terminalKeyBarJs = T.unlines
 
 -- | window.LeksahTreeZoom: pinch to zoom the Workspace and tmux trees (two
 -- fingers on a touch screen, a trackpad pinch, or a ctrl-wheel), each tree by
--- its own factor, kept per device in localStorage.  A display with no
--- pointer that can hover starts them at 120%, for rows big enough to tap.
+-- its own factor, kept per device in localStorage.  A touch-only display
+-- starts them at 120%, for rows big enough to tap.
 -- The CSS that applies the factors is in "IDE.Web.Layout".
 treeZoomJs :: Text
 treeZoomJs = T.unlines
@@ -4368,9 +4368,13 @@ treeZoomJs = T.unlines
   , "  // (Layout.hs) as --leksah-tree-zoom-NAME on the root's children."
   , "  var TREES = ['workspace', 'terminals'];"
   , "  var MIN = 0.6, MAX = 2.5;"
-  , "  // A display with no pointer that can hover (a phone, a tablet without a"
-  , "  // trackpad) starts a little larger: rows sized for a mouse are hard to tap."
-  , "  var touchOnly = !!(window.matchMedia && window.matchMedia('(any-hover: none)').matches);"
+  , "  // A touch-only display (a phone, a tablet without a trackpad) starts a"
+  , "  // little larger: rows sized for a mouse are hard to tap.  WKWebView on an"
+  , "  // iPhone does not always say \"(any-hover: none)\", so the phone app's"
+  , "  // user-agent tag (LeksahRemote/) on a touch screen counts too."
+  , "  function mq(q){ return !!(window.matchMedia && window.matchMedia(q).matches); }"
+  , "  var touchOnly = mq('(any-hover: none)') || mq('(hover: none) and (pointer: coarse)') ||"
+  , "    (/LeksahRemote\\//.test(navigator.userAgent) && navigator.maxTouchPoints > 0);"
   , "  var DEFAULT = touchOnly ? 1.2 : 1;"
   , "  var root = document.documentElement;"
   , "  var cur = {};"

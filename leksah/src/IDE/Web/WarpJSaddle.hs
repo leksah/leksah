@@ -41,6 +41,11 @@ import Control.Exception (AsyncException, SomeException, bracket, catch, fromExc
 import Control.Monad (forever, void)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (decode, encode)
+import qualified Data.Aeson as A
+import qualified Data.Aeson.KeyMap as KM
+import Data.Foldable (toList)
+import Data.List (sortOn)
+import Data.Ord (Down(..))
 import qualified Data.ByteString.Lazy as LBS
 import Data.ByteString.Lazy (ByteString)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -83,6 +88,7 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                   let sendBatch b = do
                           let bytes = encode b
                           countIn (psSent stats) (LBS.length bytes)
+                          noteWaits stats b
                           sendTextData conn bytes
                   withBatchSender sendBatch $ \publishBatch -> do
                     ctxVar <- newEmptyMVar
@@ -177,7 +183,11 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                         M.lookup syncKey <$> readIORef syncHandlers >>= \case
                             Nothing -> error "jsaddle missing sync message handler"
                             Just handler -> do
-                                next <- encode <$> handler result
+                                nextBatch <- handler result
+                                let next = encode nextBatch
+                                M.lookup syncKey <$> readIORef pageStats >>= mapM_ (\st -> do
+                                    countIn (psSync st) (LBS.length next)
+                                    noteWaits st nextBatch)
                                 sendResponse $ W.responseLBS H.status200 [("Content-Type", "application/json")] next
             (method, _) -> catch404 otherApp req sendResponse
               where catch404 = W.modifyResponse $ \resp ->
@@ -248,10 +258,18 @@ notePong = do
 -- browser (jsaddle batches) and what came back (results; each one is a round
 -- trip the build may have waited on).  Logged once the build returns, so a
 -- slow start on a phone can be put down to bytes or to round trips.
+--
+-- Also, by call site, what the page was asked for an answer: a batch that
+-- needs one (a value read back, a sync) is a round trip, and on a phone each
+-- costs a Wi-Fi latency, under the frame lock every window shares.  The site
+-- is the batch's last few names (scripts, strings, properties) before the
+-- question, which is usually enough to find the code.
 data PageStats = PageStats
     { psStart   :: UTCTime
     , psSent    :: IORef (Int, Int64)   -- ^ batches, bytes
     , psReplies :: IORef (Int, Int64)   -- ^ results, bytes
+    , psSync    :: IORef (Int, Int64)   -- ^ blocking sync requests (XHR), reply bytes
+    , psWaits   :: IORef (M.Map T.Text Int)  -- ^ batches that wait for an answer, by site
     }
 
 -- | The stats of each page still connected, by jsaddle context, so the
@@ -262,6 +280,38 @@ pageStats = unsafePerformIO (newIORef M.empty)
 
 newPageStats :: IO PageStats
 newPageStats = PageStats <$> getCurrentTime <*> newIORef (0, 0) <*> newIORef (0, 0)
+                         <*> newIORef (0, 0) <*> newIORef M.empty
+
+-- | If this batch asks the page a question, count it under its call site.
+noteWaits :: PageStats -> Batch -> IO ()
+noteWaits st b = case A.toJSON b of
+    A.Array top | (A.Array cmds : _) <- toList top ->
+        let (before, asks) = break isAsk (toList cmds)
+        in case asks of
+            [] -> return ()
+            (q : _) ->
+                let site = T.intercalate " > " (reverse (take 3 (reverse (concatMap names before))))
+                           <> " ? " <> askTag q
+                in atomicModifyIORef' (psWaits st) (\m -> (M.insertWith (+) site 1 m, ()))
+    _ -> return ()
+  where
+    isAsk (A.Object o) = KM.member "Right" o
+    isAsk _ = False
+    askTag (A.Object o) | Just (A.Object d) <- KM.lookup "Right" o
+                        , Just (A.String t) <- KM.lookup "tag" d = t
+    askTag _ = "?"
+    names (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
+                       , Just (A.String tag) <- KM.lookup "tag" d
+                       , Just (A.Array c) <- KM.lookup "contents" d =
+        case (tag, toList c) of
+            ("EvaluateScript", A.String t : _)      -> [short 50 t]
+            ("StringToValue", A.String t : _)       -> [short 30 t]
+            ("GetPropertyByName", _ : A.String t : _) -> ["." <> t]
+            ("SetPropertyByName", _ : A.String t : _) -> ["." <> t <> "="]
+            _ -> []
+    names _ = []
+    short n t = let t' = T.map (\ch -> if ch == '\n' then ' ' else ch) (T.strip t)
+                in if T.length t' > n then T.take n t' <> "…" else t'
 
 countIn :: IORef (Int, Int64) -> Int64 -> IO ()
 countIn r n = atomicModifyIORef' r (\(c, b) -> ((c + 1, b + n), ()))
@@ -271,8 +321,13 @@ logPageStats st = do
     now <- getCurrentTime
     (sc, sb) <- readIORef (psSent st)
     (rc, rb) <- readIORef (psReplies st)
+    (yc, yb) <- readIORef (psSync st)
+    waits <- readIORef (psWaits st)
     let ms = round (1000 * realToFrac (diffUTCTime now (psStart st)) :: Double) :: Int
     IO.hPutStrLn IO.stderr $ "LEK page build over the websocket: " <> show ms <> " ms, "
         <> show sc <> " batches (" <> show (sb `div` 1024) <> " KB) sent, "
-        <> show rc <> " results (" <> show (rb `div` 1024) <> " KB) back"
+        <> show rc <> " results (" <> show (rb `div` 1024) <> " KB) back, "
+        <> show yc <> " blocking sync requests (" <> show (yb `div` 1024) <> " KB)"
+    mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   waited " <> show n <> "x at " <> T.unpack site)
+        (take 25 (sortOn (Down . snd) (M.toList waits)))
 #endif
