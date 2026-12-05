@@ -2454,7 +2454,54 @@ static BOOL leksah_configure_window(NSWindow *win, int wid) {
     for (NSWindow *o in [NSApp windows])
         if (o != win && [[o frameAutosaveName] isEqualToString:autosave])
             [o setFrameAutosaveName:@""];
+    // The rectangle saved, read before setFrameUsingName: a frame saved while
+    // the window was TILED (macOS 15+: Window ▸ Fill, the green button's
+    // tiling) carries a tilingState, and setFrameUsingName brought that back
+    // as a quarter of the screen rather than the full-screen rectangle that
+    // was saved — so the window had to be maximized again after every
+    // restart.  Put the saved rectangle back ourselves (now, and once more
+    // after the system has had a moment to apply its tiling).
+    NSString *frameKey = [@"NSWindow Frame " stringByAppendingString:autosave];
+    NSString *savedStr = [[NSUserDefaults standardUserDefaults] stringForKey:frameKey];
+    // Drop the tilingState (the JSON after the numbers) before restoring:
+    // given it, the system re-tiles the window a moment after it is placed,
+    // so it flashed up as a quarter-screen tile before being put back.
+    // Without it the saved rectangle is simply restored.  (Tiling the
+    // window again saves a new one, dropped again at the next launch.)
+    NSRange brace = (savedStr != nil) ? [savedStr rangeOfString:@"{"] : NSMakeRange(NSNotFound, 0);
+    if (brace.location != NSNotFound) {
+        savedStr = [[savedStr substringToIndex:brace.location]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        [[NSUserDefaults standardUserDefaults] setObject:savedStr forKey:frameKey];
+    }
+    NSRect savedRect = NSZeroRect;
+    if (savedStr != nil) {
+        NSArray *parts = [savedStr componentsSeparatedByString:@" "];
+        if ([parts count] >= 4)
+            savedRect = NSMakeRect([parts[0] doubleValue], [parts[1] doubleValue],
+                                   [parts[2] doubleValue], [parts[3] doubleValue]);
+    }
+    BOOL savedOnScreen = NO;
+    if (NSWidth(savedRect) >= 400.0 && NSHeight(savedRect) >= 300.0)
+        for (NSScreen *sc in [NSScreen screens])
+            if (NSIntersectsRect([sc frame], savedRect)) { savedOnScreen = YES; break; }
     BOOL restored = [win setFrameUsingName:autosave];
+    if (restored && savedOnScreen && !NSEqualRects([win frame], savedRect)) {
+        NSLog(@"leksah: %@ came back as %.0f,%.0f %.0fx%.0f; putting back the saved %.0f,%.0f %.0fx%.0f",
+              autosave, NSMinX([win frame]), NSMinY([win frame]), NSWidth([win frame]), NSHeight([win frame]),
+              NSMinX(savedRect), NSMinY(savedRect), NSWidth(savedRect), NSHeight(savedRect));
+        [win setFrame:savedRect display:NO];
+    }
+    if (restored && savedOnScreen)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!NSEqualRects([win frame], savedRect)) {
+                NSLog(@"leksah: %@ re-tiled to %.0fx%.0f; putting back the saved %.0fx%.0f",
+                      autosave, NSWidth([win frame]), NSHeight([win frame]),
+                      NSWidth(savedRect), NSHeight(savedRect));
+                [win setFrame:savedRect display:YES];
+            }
+        });
     // A dying window whose content view was torn down can collapse to its
     // minimal frame (~64×64) and autosave that husk.  Never restore such a
     // frame: fall back to a sensible default and report "not restored" so the

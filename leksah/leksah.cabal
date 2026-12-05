@@ -118,6 +118,7 @@ library
         IDE.Web.AddProjectRequest
         IDE.Web.OpenWorkspace
         IDE.Web.AddServerRequest
+        IDE.Web.PairPhoneRequest
         IDE.Web.RemoteSettingsRequest
         IDE.Web.PreferencesRequest
         IDE.Web.ShortcutsRequest
@@ -157,6 +158,7 @@ library
         IDE.Web.SharedStore
         IDE.Web.RemoteAgents
         IDE.Web.WarpJSaddle
+        IDE.Web.RemoteAccess
         IDE.Web.AgentWorktrees
         IDE.Web.ClaudeQueue
         IDE.Web.NewWindowRequest
@@ -223,6 +225,7 @@ library
         IDE.Web.Widget.ContextMenu
         IDE.Web.Widget.Preferences
         IDE.Web.Widget.Shortcuts
+        IDE.Web.Widget.KeymapDyn
         IDE.Web.Widget.Welcome
         IDE.Web.Widget.Browser
         IDE.Web.Widget.Editor
@@ -232,6 +235,7 @@ library
         IDE.Web.Widget.Findbar
         IDE.Web.Widget.AddProject
         IDE.Web.Widget.AddServer
+        IDE.Web.Widget.PairPhone
         IDE.Web.Widget.PathField
         IDE.Web.Widget.RemoteSettings
         IDE.Web.Widget.Flake
@@ -302,6 +306,7 @@ library
         pretty >=1.0.1.0 && <1.2,
         pretty-show >=1.6.3 && <1.11,
         process >=1.4.3.0 && <1.7,
+        ref-tf >=0.5 && <0.6,
         reflex >=0.8.0.0 && <0.10,
         reflex-dom-core >=0.9.0.0 && <0.10,
         reflex-dom-svg >=0.3.1.1 && <0.4,
@@ -332,6 +337,13 @@ library
             wai-app-static >=3.1.6.2 && <3.2,
             wai-extra >=3.0.24.3 && <3.2,
             warp >=3.2.25 && <3.5,
+            -- warp-tls: remote access is HTTPS only (IDE.Web.RemoteAccess).
+            warp-tls >=3.4 && <3.5,
+            -- crypton, crypton-pem: the remote-access certificate's
+            -- fingerprint; qrcode-core: the Pair a Phone… QR code.
+            crypton >=1.0 && <2.3,
+            crypton-pem >=0.2 && <0.4,
+            qrcode-core >=0.9 && <0.10,
             websockets >=0.12.5.2 && <0.14,
             -- wai-websockets: IDE.Web.WarpJSaddle (leksah's jsaddle-warp handler).
             wai-websockets >=3.0 && <3.1

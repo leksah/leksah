@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- leksah's remote access is HTTPS only, with a self-signed certificate that
+     MainActivity pins by fingerprint.  No cleartext, and no certificate
+     authority is trusted: every certificate the WebView meets fails the
+     system's check and so comes to onReceivedSslError, where only the pinned
+     one is let through.  (Trusting the system CAs would let a CA-signed
+     certificate for leksah's address in without the pin ever being looked at.)
+     The pairing request has a TrustManager of its own (PinnedTrust), and links
+     elsewhere open in the browser, so neither needs a CA here. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors />
+    </base-config>
+</network-security-config>

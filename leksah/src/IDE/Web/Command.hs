@@ -15,6 +15,7 @@ import IDE.Web.AIContextRequest
 import IDE.Web.AddProjectRequest (requestAddProject)
 import IDE.Web.OpenWorkspace (requestNewWorkspace, requestOpenWorkspace)
 import IDE.Web.AddServerRequest (requestAddServer)
+import IDE.Web.PairPhoneRequest (requestPairPhone)
 import IDE.Web.CloseRequest (requestCloseActivePane)
 import IDE.Web.NewWindowRequest (requestNewWindow)
 import IDE.Web.NewLwRequest (requestFontConvert, requestConsolidate)
@@ -402,6 +403,15 @@ commandAddServer = CommandIDEAction
   ""
   "Add an ssh server to the Terminals tree"
   (const requestAddServer)
+
+-- | Workspace ▸ Pair a Phone…: the QR code that pairs the Leksah phone app
+-- with this leksah, behind a warning ("IDE.Web.Widget.PairPhone").  Same
+-- bridge pattern as Add Server….
+commandPairPhone :: Command
+commandPairPhone = CommandIDEAction
+  ""
+  "Show the QR code that pairs the Leksah app on your phone with this leksah"
+  (const requestPairPhone)
 
 -- | AI ▸ Grab Region: select a screen rectangle and drop its PNG path into the
 -- terminal named by the capture-target setting.  The orchestration

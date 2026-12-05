@@ -35,6 +35,7 @@ allCommands =
     , always "workspace.openWorkspace"    "Open Workspace…"       commandOpenWorkspace
     , always "workspace.addProject"       "Add Project…"          commandAddProject
     , always "workspace.addServer"        "Add Server…"           commandAddServer
+    , always "workspace.pairPhone"        "Pair a Phone…"         commandPairPhone
     , always "workspace.saveFile"         "Save File"             CommandFileSave
     , always "workspace.closeFile"        "Close File"            commandFileClose
     , always "workspace.refreshNix"       "Refresh Nix Environment" commandRefreshNix

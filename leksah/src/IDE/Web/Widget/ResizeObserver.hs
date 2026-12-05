@@ -34,7 +34,7 @@ import Data.Map (Map)
 import Data.Text (Text)
 
 import Language.Javascript.JSaddle
-       (MonadJSM, liftJSM, new, jsg, js, js1, fun, valToNumber)
+       (MonadJSM, liftJSM, new, jsg, js, js1, asyncFunction, valToNumber)
 import GHCJS.Marshal.Pure (pToJSVal)
 import qualified GHCJS.DOM.Types as DOM (Element)
 
@@ -61,8 +61,10 @@ resizeObserver el = do
   (resizeE, fire) <- newTriggerEvent
   pb <- getPostBuild
   performEvent_ $ ffor pb $ \_ -> liftJSM $ do
-    ro <- new (jsg ("ResizeObserver" :: Text))
-              (fun $ \_ _ args -> case args of
+    -- An ASYNCHRONOUS callback: it only fires a trigger, so the page need
+    -- not wait for it.  A synchronous one costs a phone a blocking
+    -- XMLHttpRequest round trip per resize (the native windows nothing).
+    cb <- asyncFunction $ \_ _ args -> case args of
                   (entries:_) -> do
                       -- entries[0].contentRect.{width,height}; the entry's rect
                       -- is precomputed, so reading it forces no extra reflow.
@@ -71,7 +73,8 @@ resizeObserver el = do
                       w <- valToNumber =<< rect ^. js ("width" :: Text)
                       h <- valToNumber =<< rect ^. js ("height" :: Text)
                       liftIO $ fire (w, h)
-                  _ -> return ())
+                  _ -> return ()
+    ro <- new (jsg ("ResizeObserver" :: Text)) [cb]
     -- pToJSVal (not toJSVal marshalling): the Element instance misbehaves under
     -- the GHC JS backend (same workaround as the xterm ResizeObserver call).
     void $ ro ^. js1 ("observe" :: Text) (pToJSVal el)

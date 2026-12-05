@@ -25,12 +25,11 @@ import GHCJS.DOM (currentDocumentUnchecked)
 import GHCJS.DOM.Types (EventTarget(..), Node(..), uncheckedCastTo)
 import GHCJS.DOM.Node (contains)
 import qualified GHCJS.DOM.Event as Event (getTargetUnchecked)
-import GHCJS.DOM.EventM (event, onSync)
+import GHCJS.DOM.EventM (event, onAsync)
 import GHCJS.DOM.GlobalEventHandlers (mouseDown)
 
-import Control.Monad.IO.Class (liftIO)
 import Reflex
-       (ffor, foldDyn, holdDyn, leftmost, never, newTriggerEvent,
+       (ffor, foldDyn, leftmost, never,
         switchHold, Event)
 import Reflex.Dom.Core
        (text, el, el', elAttr', dyn, wrapDomEventMaybe, _element_raw, (=:), domEvent, EventName(..))
@@ -39,7 +38,7 @@ import IDE.Web.Theme
        (selectionColor, barTopColor, barBottomColor,
         menuTopColor, menuBottomColor, dropShadowColor)
 import IDE.Web.Events (MenubarEvents(..))
-import IDE.Web.Keybindings (registerKeymapListener)
+import IDE.Web.Widget.KeymapDyn (keymapDyn)
 import IDE.Web.MenuModel (MenuItem, renderedMenus)
 import IDE.Web.Widget.Menu (menuItems)
 import IDE.Web.Frame (MonadWidget)
@@ -112,10 +111,7 @@ menubarWidget
   :: MonadWidget t m
   => m (Event t MenubarEvents)
 menubarWidget = do
-  (kmE, fireKm) <- newTriggerEvent
-  -- Fires immediately with the current table, then on every reload.
-  liftIO (registerKeymapListener fireKm)
-  kmD <- holdDyn [] kmE
+  kmD <- keymapDyn
   switchHold never =<< dyn (menubarFor . renderedMenus <$> kmD)
 
 menubarFor
@@ -139,8 +135,13 @@ menubarFor menus = mdo
                , leftmost (map (\(_, _, m) -> m) results) )
 
   -- A mousedown anywhere outside the menubar closes the open menu.
+  -- Asynchronous: this listener is on the whole document, always, and a
+  -- synchronous one froze a remote page (a phone) for a blocking round trip
+  -- or more on EVERY press — the page waits while it is answered, and the
+  -- 'contains' below is a question back to the page.  It never prevents
+  -- the default, so nothing needs the page to wait.
   doc <- currentDocumentUnchecked
-  outsideE <- wrapDomEventMaybe doc (`onSync` mouseDown) $ do
+  outsideE <- wrapDomEventMaybe doc (`onAsync` mouseDown) $ do
     t <- event >>= Event.getTargetUnchecked
     bool (Just ()) Nothing <$> contains (_element_raw bar) (Just (uncheckedCastTo Node t))
 

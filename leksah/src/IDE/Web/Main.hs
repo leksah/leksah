@@ -31,12 +31,12 @@ import Control.Concurrent
         newEmptyMVar, forkIO, killThread, myThreadId,
         rtsSupportsBoundThreads, getNumCapabilities, setNumCapabilities)
 import GHC.Conc (getNumProcessors)
-import Control.Concurrent.MVar (MVar, newMVar, withMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar, withMVar)
 import System.IO.Unsafe (unsafePerformIO)
 import Control.Concurrent.STM (atomically, readTChan, readTVarIO)
 import GHC.Conc.Sync (labelThread)
 import IDE.Web.RestartRequest (setRestartHandler)
-import Control.Exception (SomeException, catch, try)
+import Control.Exception (SomeException, catch, evaluate, finally, try)
 import GHC.IO.Encoding (setLocaleEncoding, utf8)
 import GHC.Stats
        (getRTSStats, getRTSStatsEnabled, RTSStats(..), GCDetails(..))
@@ -49,7 +49,7 @@ import GHC.Profiling (requestHeapCensus)
 #endif
 import Control.Lens (view, (^.), (^..), (^?), (?~), (.~), (%~), (<&>), _Just)
 import Control.Applicative ((<|>), optional)
-import Control.Monad (foldM, forever, forM, forM_, guard, unless, when, void)
+import Control.Monad (foldM, forever, forM, forM_, guard, mfilter, unless, when, void)
 import Control.Monad.IO.Class (MonadIO(..))
 
 import Data.ByteString (ByteString)
@@ -69,11 +69,13 @@ import Data.Map (mapKeys)
 import qualified Data.Map as M
        (Map, keys, elems, toList, toAscList, fromList, fromListWith, union,
         findWithDefault, lookup, insert, insertWith, adjust, delete,
-        member, filter, filterWithKey, keysSet, singleton, mapWithKey, mapMaybe, empty, size, null)
+        member, filter, filterWithKey, keysSet, singleton, mapWithKey, mapMaybe, empty, size, null, partition)
 import Data.Map (Map)
 import qualified Data.Set as S
-       (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList)
-import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
+       (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList, toAscList, union)
+import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
+import System.Timeout (timeout)
 import Data.Text (Text)
 import qualified Data.Text as T (pack, unpack, unlines, isPrefixOf, null, intercalate, breakOn, breakOnEnd, drop, dropEnd, length, take, stripPrefix, takeWhile, all, splitOn, replace, concatMap, singleton, dropWhile)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8)
@@ -84,7 +86,8 @@ import Text.Read (readMaybe)
 import System.Directory
        (createDirectoryIfMissing, doesFileExist, doesDirectoryExist,
         getDirectoryContents, removeFile,
-        getHomeDirectory, makeRelativeToCurrentDirectory)
+        getHomeDirectory, makeRelativeToCurrentDirectory,
+        getFileSize, getModificationTime)
 import IDE.Utils.Spawn (readProcessWithExitCode)
 import Data.Aeson (Value, decodeStrict', encode, withObject, (.:))
 import qualified Data.Aeson as A
@@ -117,12 +120,14 @@ import Network.Socket
         SocketType(Stream), defaultProtocol, tupleToHostAddress)
 import qualified Network.HTTP.Types as H (status200, status504)
 import qualified Network.Wai as W
-       (responseLBS, pathInfo, requestMethod, strictRequestBody)
+       (responseLBS, pathInfo, requestMethod, strictRequestBody, isSecure)
 import Network.Wai.Application.Static
        (defaultWebAppSettings, staticApp)
 import Network.Wai.Handler.Warp
-       (defaultSettings, setTimeout, setPort, runSettings, runSettingsSocket)
-import Network.WebSockets (defaultConnectionOptions)
+       (defaultSettings, setTimeout, runSettingsSocket)
+import Network.WebSockets
+       (ConnectionOptions(..), CompressionOptions(..), defaultConnectionOptions,
+        defaultPermessageDeflate)
 
 import Criterion.Measurement (initializeTime)
 #endif
@@ -134,7 +139,7 @@ import Clay
         FontFaceSrc(..))
 
 import Language.Javascript.JSaddle
-       (JSM, eval, syncPoint, jsg, js, js0, js1, js2, js3, js4, jss, fun, valToText, valToBool, valToNumber, liftJSM, runJSM)
+       (JSM, eval, syncPoint, jsg, js, js0, js1, js2, js3, js4, jss, fun, asyncFunction, valToText, valToBool, valToNumber, liftJSM, runJSM)
 import IDE.Web.Dom (focusElement)
 #if defined(ghcjs_HOST_OS)
 -- Under the JS backend jsaddle-warp is a base-only shim whose `run` executes
@@ -145,7 +150,8 @@ import qualified Language.Javascript.JSaddle.Warp as JSW (run)
 import Language.Javascript.JSaddle.Warp
        (jsaddleJs, jsaddleOr, debugWrapper)
 import Language.Javascript.JSaddle.Terminal.Bootstrap (bootstrapHtml)
-import IDE.Web.WarpJSaddle (jsaddleOrWatched)
+import IDE.Web.WarpJSaddle (jsaddleOrWatched, notePageBuilt)
+import IDE.Web.RemoteAccess (localGate, serveLeksah, serveRemoteWhenFree)
 import Language.Javascript.JSaddle.Types (JSContextRef(contextId))
 import IDE.Web.JsaddleTunnel (tunnelSyncRequest)
 import GHCJS.DOM.Debug (addDebugMenu)
@@ -165,7 +171,7 @@ import Reflex.Dom.Core
 
 import IDE.Web.Attach (mainWidgetWithCssGuarded)
 import IDE.Web.WindowScope
-       (newWindowScope, registerWindowScope, registerContextWindow, onCurrentScopeClose,
+       (newWindowScope, registerWindowScope, registerContextWindow, onCurrentScopeClose, onScopeClose,
         forkInCurrentScope)
 
 import IDE.App
@@ -231,8 +237,8 @@ import IDE.Web.OpenWorkspace
         openWorkspaceToken)
 import IDE.Web.Theme (themeVarsCss, paletteCss, contrastCss, bgColor, fgColor)
 import IDE.Web.WindowBridge
-       (WindowBridge(..), registerWindowBridge, startWindowBridgeDrains,
-        setFocusedLeaf)
+       (WindowBridge(..), registerWindowBridge, unregisterWindowBridge,
+        startWindowBridgeDrains, setFocusedLeaf)
 import IDE.Web.ScreenshotRequest (requestScreenshotRegion)
 import IDE.Web.RegionCapture
        (screenCaptureAllowed, grabRegionToTarget, grabRegionToFile,
@@ -293,7 +299,7 @@ import IDE.Web.TerminalInput
        (setActiveTerminal, setActiveConvertible, setActiveViewSplit,
         setActiveSplitWindow,
         selectSplitActiveTerminal, focusTerminalPane, dispatchTmuxPrefix,
-        getActiveTerminal, stopCCFor)
+        getActiveTerminal, stopCCFor, focusTerminalPaneAfterMove)
 import IDE.Web.SnapRequest (SnapReq(..))
 import IDE.Web.TmuxServer
        (TmuxServer(..), serverOfTabKey, rawTmuxId, qualifyTmuxId, tmuxOutOn, tmuxCmdOn,
@@ -312,7 +318,7 @@ import IDE.Web.Events
        (IDEWidget(..), TabEvents(..), TabKey(..), TerminalEvents(..),
         FindbarEvents(..), FlipItem(..),
         KeymapEvents(..),
-        _ToolbarCommand, _ToolbarTitleClick, _ToolbarMenuClick, _MenubarCommand, _KeymapCommand, _PackageCommand,
+        _ToolbarCommand, _ToolbarTitleClick, _WelcomeShowPane, _WelcomeSwitch, _ToolbarMenuClick, _MenubarCommand, _KeymapCommand, _PackageCommand,
         _ProjectPackageEvents, _ProjectCommand, _NewTerminal, _SelectTerminal,
         _CloseTerminal, _SelectTerminalWindow, _SelectTerminalPane,
         _NewRemoteTerminal, _SelectRemoteHost, _ToggleRemoteStartup, _WakeRemoteHost,
@@ -352,6 +358,7 @@ import IDE.Web.Widget.PathField (pathFieldKeysJs)
 import IDE.Web.ProjectRecents
        (addRecentEntry, emptyProjectRecents, setProjectRecents)
 import IDE.Web.Widget.AddServer (addServerDialog)
+import IDE.Web.Widget.PairPhone (pairPhoneDialog)
 import IDE.Web.Widget.RemoteSettings (remoteSettingsDialog)
 import IDE.Web.Widget.Flipper (flipperCss, flipperWidget, overlayKeysJs)
 import IDE.Web.Widget.AIPicker (aiPickerCss, aiChoiceLabel, aiPickerKeysJs)
@@ -1341,7 +1348,7 @@ newIDE showMenubar macTitlebar developLeksah runJs = do
                             -- Clamped on the way IN as well as on the way out,
                             -- so a hand-edited or corrupt session file can't
                             -- restore a window at an unusable size.
-                            (clampZoom (fromMaybe 100 (wwsZoom w))))
+                            (clampZoom (fromMaybe 100 (wwsZoom w))) False False)
               | (i, w) <- zip [0 ..] wwsList ]
             nWins    = length wwsList
         metaLog $ "boot: session + leksah windows read (" <> show nWins <> " window(s))"
@@ -1391,7 +1398,7 @@ splitFrontendMain = do
   IO.hPutStrLn IO.stderr $
     "leksah split-frontend backend on http://127.0.0.1:" <> show leksahPort
     <> "/ (site root " <> site <> ")"
-  runSettings (setPort leksahPort (setTimeout 3600 defaultSettings)) =<<
+  serveLeksah leksahPort =<<
     jsaddleOr defaultConnectionOptions
               (bridgeBackendMain >> syncPoint)
               (\req sendResponse ->
@@ -1450,7 +1457,7 @@ defaultWebWindow :: WebWindow
 defaultWebWindow = WebWindow
   { _wwWide0 = [], _wwActive = Nothing
   , _wwTall = TallShow, _wwWide1 = TallShow, _wwFrame = Nothing
-  , _wwZoom = 100 }
+  , _wwZoom = 100, _wwRemote = False, _wwOffline = False }
 
 -- | Allocate a fresh 'WindowId', seed a default 'WebWindow' for it, and make it
 -- the active window if none is yet.  A cell write, so any already-open window
@@ -1494,6 +1501,173 @@ mintNewWindow app = do
 freshWindowsRef :: IORef (S.Set WindowId)
 freshWindowsRef = unsafePerformIO (newIORef S.empty)
 
+-- | A window for a page on another machine (a phone, over the HTTPS
+-- remote-access port): one more leksah window.  Never the Mac's window 0: a
+-- phone given window 0 would fight the Mac over it (one active tab, one tmux
+-- control client between them, each replacing the other's).  It starts at 100%
+-- zoom whatever the Mac's window uses.  It is NOT made the key window: a
+-- phone that merely connects (or reconnects, waking in a pocket) must not
+-- take the Mac's ⌘-keys, menus and "bring here" away from the person at the
+-- Mac.  The phone's page claims key when it is touched ('claimKeyWindow').
+mintRemoteWindow :: App -> IO WindowId
+mintRemoteWindow app = do
+  wid <- mintWindowId app
+  modifyCell (appUi app) $ \ui ->
+    ui & webWindows %~ M.adjust (\ww -> ww { _wwZoom = 100, _wwRemote = True }) wid
+  return wid
+
+-- | The window for a phone's connection: the one it had before ('prevRemote',
+-- kept in the page's localStorage), if leksah still has it, else a new one.
+-- So a phone that went to another app, or to sleep, comes back to its own
+-- window, terminals and all.  Each claim gets a new generation: the old
+-- connection's 'remoteWindowGone' (often noticed AFTER the new one claims
+-- the window) then leaves the window alone.
+--
+-- Never another client's window.  The id is only taken back from a page
+-- told it in THIS run ('remoteRunId': ids start again from 1 after a
+-- restart, so a phone remembering window 2 would otherwise claim a window
+-- just given to another phone), and a window still connected only by the
+-- client that last claimed it (@client@: the phone app's install, or a
+-- browser tab — see the page's 'leksahClientId').  A window whose
+-- connection has gone is anyone's who remembers it.  Claims are made one
+-- at a time ('remoteClaimLock'): two pages arriving together would
+-- otherwise both find a window free and both take it.
+--
+-- (A browser tab DUPLICATED from another copies its sessionStorage, and so
+-- is the same client to us: it can share its original's window.  A page
+-- has no reliable way to tell a duplicate from a reload.)
+claimRemoteWindow :: App -> Maybe WindowId -> Text -> IO (WindowId, Int)
+claimRemoteWindow app prev client = withMVar remoteClaimLock $ \_ -> do
+  ui <- readCell (appUi app)
+  owners <- readIORef remotePagesRef
+  wid <- case prev of
+    Just w | Just ww <- M.lookup w (ui ^. webWindows), _wwRemote ww
+           , _wwOffline ww || M.lookup w owners == Just client -> do
+      modifyCell (appUi app) (webWindows %~ M.adjust (\x -> x { _wwOffline = False }) w)
+      return w
+    _ -> mintRemoteWindow app
+  atomicModifyIORef' remotePagesRef (\m -> (M.insert wid client m, ()))
+  gen <- atomicModifyIORef' remoteGensRef $ \m ->
+    let g = maybe 0 (+ 1) (M.lookup wid m) in (M.insert wid g m, g)
+  return (wid, gen)
+
+{-# NOINLINE remoteClaimLock #-}
+remoteClaimLock :: MVar ()
+remoteClaimLock = unsafePerformIO (newMVar ())
+
+-- | The client that last claimed each remote window ('claimRemoteWindow').
+{-# NOINLINE remotePagesRef #-}
+remotePagesRef :: IORef (Map WindowId Text)
+remotePagesRef = unsafePerformIO (newIORef M.empty)
+
+-- | This run of leksah, as pages are told it with their window id: an id
+-- remembered from an earlier run names nothing ('claimRemoteWindow').
+{-# NOINLINE remoteRunId #-}
+remoteRunId :: Text
+remoteRunId = unsafePerformIO $
+  T.pack . show . (round :: Double -> Integer) . (* 1000) . realToFrac <$> getPOSIXTime
+
+-- | Generation of each remote window's latest connection ('claimRemoteWindow').
+{-# NOINLINE remoteGensRef #-}
+remoteGensRef :: IORef (Map WindowId Int)
+remoteGensRef = unsafePerformIO (newIORef M.empty)
+
+-- | Window @wid@'s page was touched: make it the key window.  A REMOTE
+-- window that takes key from a Mac window remembers that window, and
+-- 'remoteWindowGone' gives key back to it — not to whichever Mac window
+-- happens to sort first.
+claimKeyWindow :: WindowId -> AppAction
+claimKeyWindow wid app = do
+  (prev, remote) <- stateCell (appUi app) $ \ui ->
+    let isRemote w = maybe False _wwRemote (M.lookup w (ui ^. webWindows))
+    in (ui & activeWindow ?~ wid, (ui ^. activeWindow, isRemote))
+  case prev of
+    Just p | remote wid, p /= wid, not (remote p) ->
+      atomicModifyIORef' remoteKeyPrevRef (\m -> (M.insert wid p m, ()))
+    _ -> return ()
+
+-- | The Mac window each remote window last took key from ('claimKeyWindow').
+{-# NOINLINE remoteKeyPrevRef #-}
+remoteKeyPrevRef :: IORef (Map WindowId WindowId)
+remoteKeyPrevRef = unsafePerformIO (newIORef M.empty)
+
+-- | Who gets key when remote window @wid@ goes: the Mac window it took key
+-- from, if that is still open, else any Mac window, else (none left) @wid@.
+keyAfterRemote :: WindowId -> Maybe WindowId -> WebUi -> Maybe WindowId
+keyAfterRemote wid prev ui =
+  let local w = maybe False (not . _wwRemote) (M.lookup w (ui ^. webWindows))
+      others = [ w | (w, ww) <- M.toList (ui ^. webWindows), w /= wid, not (_wwRemote ww) ]
+  in (prev >>= \p -> if local p then Just p else Nothing) <|> listToMaybe others
+
+-- | How long a phone's window waits for the phone to come back, in seconds.
+remoteWindowGrace :: Int
+remoteWindowGrace = 10 * 60
+
+-- | Connection generation @gen@ of remote window @wid@ has gone.  The window
+-- stops being the key window at once (requests routed there would reach no
+-- one), and is dropped after 'remoteWindowGrace' unless the phone has come
+-- back to it by then.  (Its terminals' control clients have already gone with
+-- the connection's scope; the Mac can take any of its terminals back
+-- meanwhile, as from any window.)
+remoteWindowGone :: App -> WindowId -> Int -> IO ()
+remoteWindowGone app wid gen = do
+  latest <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
+  when latest $ do
+    prev <- M.lookup wid <$> readIORef remoteKeyPrevRef
+    modifyCell (appUi app) $ \ui0 ->
+      let ui = ui0 & webWindows %~ M.adjust (\x -> x { _wwOffline = True }) wid
+      in case ui ^. activeWindow of
+        Just a | a == wid -> ui & activeWindow .~ (keyAfterRemote wid prev ui <|> Just wid)
+        _ -> ui
+    void . forkIO $ do
+      threadDelay (remoteWindowGrace * 1000000)
+      still <- (== Just gen) . M.lookup wid <$> readIORef remoteGensRef
+      when still $ do
+        atomicModifyIORef' remoteGensRef (\m -> (M.delete wid m, ()))
+        dropRemoteWindow app wid
+
+-- | A remote window's connection has gone: forget the window.  Its tabs —
+-- the files the phone opened, its terminals — move to the window that is key
+-- after it (as File ▸ Close Window's 'closeWindowMerge' does), so nothing
+-- opened on the phone vanishes from leksah.  'syncLwTabs' then squares the
+-- terminals with their leksah windows (their tmux sessions live on).
+dropRemoteWindow :: App -> WindowId -> IO ()
+dropRemoteWindow app wid = do
+  unregisterWindowBridge wid
+  atomicModifyIORef' remotePagesRef (\m -> (M.delete wid m, ()))
+  prev <- atomicModifyIORef' remoteKeyPrevRef (\m -> (M.delete wid m, M.lookup wid m))
+  modifyCell (appUi app) $ \ui ->
+    let rest = M.delete wid (ui ^. webWindows)
+        key = case ui ^. activeWindow of
+                Just a | a /= wid, M.member a rest -> Just a
+                _ -> keyAfterRemote wid prev ui <|> listToMaybe (M.keys rest)
+    in case (M.lookup wid (ui ^. webWindows), key) of
+         (Just gone, Just target) -> syncLwTabs $
+           ui & webWindows .~ M.adjust (mergeWide0 gone) target rest
+              & activeWindow ?~ target
+         _ -> ui
+
+-- | Window @gone@'s wide0 tabs added to the end of window @tw@'s (a tab is in
+-- one window only, so none is listed twice); @tw@ keeps its own active tab.
+mergeWide0 :: WebWindow -> WebWindow -> WebWindow
+mergeWide0 gone tw =
+  tw { _wwWide0 = _wwWide0 tw ++ filter (\k -> k `notElem` _wwWide0 tw && not (isWelcome k)) (_wwWide0 gone)
+     , _wwActive = _wwActive tw <|> (mfilter (not . isWelcome) (_wwActive gone)) }
+  where isWelcome k = case k of WelcomeKey _ -> True; _ -> False
+
+-- | The windows a session file keeps.  A remote (phone) window is not one of
+-- them — the phone gets a new window when it next connects — but its tabs
+-- are: they go to the first Mac window, as they would when the phone's
+-- window is dropped ('dropRemoteWindow').
+sessionWindows :: Map WindowId WebWindow -> [WebWindow]
+sessionWindows wins =
+  let (remote, local) = M.partition _wwRemote wins
+      gone = defaultWebWindow { _wwWide0 = concatMap _wwWide0 (M.elems remote) }
+  in case M.elems local of
+       [] | M.null remote -> []
+          | otherwise -> [gone]
+       w : ws -> mergeWide0 gone w : ws
+
 -- | Adopt a 'WindowId' the native side already created, ensuring its 'WebWindow'
 -- exists (idempotent: keeps any entry the native seed already inserted).
 adoptWindowId :: WindowId -> App -> IO ()
@@ -1504,7 +1678,7 @@ adoptWindowId wid app = modifyCell (appUi app) $ \ui ->
 -- | The wide0 (editor/terminal) state a window has before it is seeded — used
 -- only as a 'M.findWithDefault' fallback (every live window is seeded first).
 emptyWebWindow :: WebWindow
-emptyWebWindow = WebWindow [] Nothing TallShow TallShow Nothing 100
+emptyWebWindow = WebWindow [] Nothing TallShow TallShow Nothing 100 False False
 
 -- | Move wide0 tab @k@ into window @w@ as its new MRU-front active tab, removing
 -- it from whichever window currently owns it.  This is how "open from the shared
@@ -1626,6 +1800,13 @@ lwFocusedWindow tree lw = do
 -- window when the tree resolves one (falling back to any of its session's tabs,
 -- or its remote TerminalKey tab).  Shared side/bottom tabs and panes not open
 -- in any window's wide0 have no owner ('Nothing').
+-- | How the flipper draws a window's icon: 0 a Mac window, 1 a phone's
+-- window, 2 a phone's window while the phone is away.
+flipWindowKind :: Map WindowId WebWindow -> WindowId -> Int
+flipWindowKind wins w = case M.lookup w wins of
+  Just ww | _wwRemote ww -> if _wwOffline ww then 2 else 1
+  _ -> 0
+
 flipOwnerWindow :: Map Text LeksahWindow -> Map Text (Text, [TmuxWindow]) -> Map WindowId WebWindow -> FlipItem -> Maybe WindowId
 flipOwnerWindow lws tree wins fi =
   let ks = case fi of
@@ -1670,7 +1851,8 @@ popOutSrcJson lws tree fi = case fi of
 
 -- | The narrow-mode hook (see 'narrowCss' in "IDE.Web.Layout"): keeps the
 -- html.leksah-narrow class in step with the window width (below
--- 'narrowBreakpoint' CSS px, or when window.__leksahForceNarrow is set) and
+-- 'narrowBreakpoint' CSS px, when window.__leksahForceNarrow is set, or in the
+-- Leksah iOS/Android apps, whose user agent says @LeksahRemote/@) and
 -- reports it through window.leksahNarrowChanged; in narrow mode a tap outside
 -- the open flipper or ☰ menu closes it.
 narrowModeJs :: Text
@@ -1681,7 +1863,8 @@ narrowModeJs = T.unlines
   , "  var mq = window.matchMedia('(max-width: " <> T.pack (show narrowBreakpoint) <> "px)');"
   , "  var root = document.documentElement;"
   , "  window.leksahApplyNarrow = function(){"
-  , "    var on = mq.matches || !!window.__leksahForceNarrow;"
+  , "    var on = mq.matches || !!window.__leksahForceNarrow"
+  , "      || /\\bLeksahRemote\\//.test(navigator.userAgent);"
   , "    root.classList.toggle('leksah-narrow', on);"
   , "    if (!on) root.classList.remove('narrow-menu-open');"
   -- Told to Haskell on a LATER tick, never synchronously: this first runs
@@ -1803,7 +1986,83 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- Resolve this connection's window identity: adopt the id the native side
   -- pre-created (restore / New Window), or mint one (the first wkwebview window
   -- and every leksah-warp browser connection).
-  wid <- liftIO $ maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+#if defined(ghcjs_HOST_OS)
+  let remote = False
+      pageInfo = [] :: [Text]
+#else
+  -- Only the remote-access listener is HTTPS (the loopback port is plain
+  -- HTTP, and native windows are not served over the network at all).
+  --
+  -- One round trip asks all this page's questions (each is a wait on a
+  -- phone's Wi-Fi): is it remote, which window did it have (a phone coming
+  -- back from another app, from sleep, after a restart of its page: see
+  -- 'claimRemoteWindow'), and did it load the editor and terminal bundles
+  -- itself ('remoteIndexHtml')?
+  -- Which client this is ('leksahClientId'), and the window it had.  The
+  -- phone apps (one WebView each) keep their id in localStorage, so an app
+  -- relaunched — even before leksah notices its old connection has gone —
+  -- is the same client and gets its window back; a browser keeps one per
+  -- tab, in sessionStorage (kept across a reload).  The window id is kept
+  -- per client, so one tab can't overwrite another's.
+  pageInfo <- T.splitOn "|" <$> (valToText =<< eval
+    ("location.protocol + '|' + (window.leksahBundlesPreloaded ? '1' : '') + '|'"
+      <> " + (location.protocol !== 'https:' ? '' : (function(){"
+      <> "      var st = /\\bLeksahRemote\\//.test(navigator.userAgent) ? localStorage : sessionStorage;"
+      <> "      var id = st.getItem('leksahClientId');"
+      <> "      if (!id) { id = Date.now().toString(36) + Math.random().toString(36).slice(2);"
+      <> "                 st.setItem('leksahClientId', id); }"
+      <> "      window.leksahClientId = id;"
+      <> "      return (localStorage.getItem('leksahRemoteWindow:' + id) || '') + '|' + id; })())" :: Text))
+  let remote = take 1 pageInfo == ["https:"]
+      bundlesPreloaded = take 1 (drop 1 pageInfo) == ["1"]
+#endif
+  -- "RUN:ID", from 'remoteRunId'; an id from another run (or the old bare
+  -- form) is no id at all.
+  let prevRemote = if not remote then Nothing else
+        case T.splitOn ":" <$> listToMaybe (drop 2 pageInfo) of
+          Just [run, n] | run == remoteRunId -> WindowId <$> readMaybe (T.unpack n)
+          _ -> Nothing
+      clientId = fromMaybe "" (listToMaybe (drop 3 pageInfo))
+  (wid, remoteGen) <- liftIO $ if remote
+    then claimRemoteWindow app prevRemote clientId
+    else (\w -> (w, 0)) <$> maybe (mintWindowId app) (\w -> adoptWindowId w app >> return w) mbWid
+  -- This window's lifetime ("IDE.Web.WindowScope"): the native close path
+  -- closes it ('closeWindowNetwork'), which unsubscribes the network from the
+  -- shared state and ends its frame loop.  Made as soon as the window is
+  -- claimed, so a phone that goes away while its page is still being set
+  -- up and built (minutes, on a phone) still gives its window up
+  -- ('remoteWindowGone') instead of leaving it in every flipper for good.
+  scope <- liftIO newWindowScope
+  liftIO $ registerWindowScope (case wid of WindowId n -> n) scope
+  -- (and which browser connection it is, for the warp front end: a reload
+  -- retires the window — 'IDE.Web.WindowScope.connectionClosed')
+#if !defined(ghcjs_HOST_OS)
+  connCtx <- askJSM
+  liftIO $ registerContextWindow (contextId connCtx) scope
+#endif
+  -- A phone's window outlives its connection for a while
+  -- ('remoteWindowGone'), so it can come back to it.
+  when remote . liftIO . onScopeClose scope $ remoteWindowGone app wid remoteGen
+  -- Remember it, under this client; and forget what other runs left (and
+  -- the shared slot of earlier versions), or a browser's tabs would pile up
+  -- entries for good.
+  when remote . void . eval $ T.unlines
+    [ "(function(run, w){"
+    , "  try {"
+    , "    for (var i = localStorage.length - 1; i >= 0; i--) {"
+    , "      var k = localStorage.key(i);"
+    , "      if (k === 'leksahRemoteWindow' || (k && k.indexOf('leksahRemoteWindow:') === 0"
+    , "          && (localStorage.getItem(k) || '').indexOf(run + ':') !== 0))"
+    , "        localStorage.removeItem(k);"
+    , "    }"
+    , "    localStorage.setItem('leksahRemoteWindow:' + window.leksahClientId, run + ':' + w);"
+    , "  } catch (e) {}"
+    , "})('" <> remoteRunId <> "', '" <> T.pack (show (case wid of WindowId n -> n)) <> "')" ]
+  -- A phone served by the Mac app has neither the Mac's native menu bar nor
+  -- its title bar: it gets the web menu (☰), and no room is left for the
+  -- traffic-light buttons.
+  let showMenubar' = showMenubar || remote
+      macTitlebar' = macTitlebar && not remote
   -- Tag this context with its window id, so tooling (leksah-cmd js eval, which
   -- broadcasts to every context) can tell the windows apart.
   _ <- eval ("window.leksahWindowId = " <> T.pack (show (case wid of WindowId n -> n)))
@@ -1837,30 +2096,12 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- and PAUSES rendering, and the pane shows empty).
   xtermCss <- encodeUtf8 <$> (valToText =<< eval ("window.leksahXtermCss || ''" :: Text))
 #else
-  -- CodeMirror 6 (bundled, exposes window.LeksahCM). It injects its own
-  -- styles (incl. the editor theme) at runtime, so there is no CSS to load.
-  _ <- liftIO (readFile $ dataDir </> "cm6/leksah-cm6.js") >>= eval
-
-  -- xterm.js (terminal pane) — loaded as globals `Terminal` / `FitAddon`.
+  -- The editor and terminal bundles, in this order (see 'pageBundles' for
+  -- what each is).  A phone's page loaded them itself, as cached <script>
+  -- files ('remoteIndexHtml'); everywhere else they are sent over the bridge.
   xtermCss <- liftIO . BS.readFile $ dataDir </> "xterm/xterm.css"
-  _ <- liftIO (readFile $ dataDir </> "xterm/xterm.js") >>= eval
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-fit.js") >>= eval
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-webgl.js") >>= eval
-  -- Unicode 11 width tables: xterm.js defaults to Unicode 6, where emoji
-  -- measure width 1 — modern apps and tmux assume 2, so glyphs like ✅
-  -- squeeze into one cell and misalign everything after them.
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-unicode11.js") >>= eval
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-search.js") >>= eval
-  -- Inline images rendered into the scrollback — SIXEL, iTerm2 OSC 1337 and the
-  -- kitty graphics protocol, so img2sixel/chafa/imgcat/icat just work.  A
-  -- program in a tmux pane wraps them in tmux's DCS passthrough
-  -- (allow-passthrough, see ReplTmux.writeTmuxConf), which IDE.Web.KittyGraphics
-  -- unwraps on the way in — that module also serves the transmission media the
-  -- addon can't (kitty's t=s shared memory, t=f files).
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-image.js") >>= eval
-  -- OSC 52: programs in a terminal (vim/tmux copy-mode, incl. over ssh where
-  -- pbcopy can't reach) set the system clipboard.
-  _ <- liftIO (readFile $ dataDir </> "xterm/addon-clipboard.js") >>= eval
+  unless bundlesPreloaded $
+    forM_ pageBundles $ \b -> liftIO (readFile $ dataDir </> b) >>= eval
 #endif
   metaLog "boot: editor + xterm bundles eval'd"
 
@@ -1868,7 +2109,7 @@ jsMain showMenubar macTitlebar mbWid app = do
   _ <- eval terminalLinksJs
   -- Routes clicks on the links in an Agents-pane description (window.LeksahAgentLinks).
   _ <- eval agentLinksJs
-  _ <- eval (badgesJs showMenubar)
+  _ <- eval (badgesJs showMenubar')
 
   -- Defines window.LeksahTmux: the tmux C-b prefix interceptor attached to each
   -- xterm.  Enabled per the tmuxInterceptPrefix pref (mirrored in from reflex).
@@ -1879,6 +2120,10 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- pixel-mouse programs (farsee) see coordinates in the same units as their
   -- TIOCGWINSZ.  Applied in the CC widget's onData path.
   _ <- eval terminalMouseScaleJs
+  -- window.LeksahKeyBar: the on-screen terminal keys for phones.
+  _ <- eval terminalKeyBarJs
+  -- window.LeksahTreeZoom: pinch-zoom for the Workspace and tmux trees.
+  _ <- eval treeZoomJs
 
   -- Builds xterm linkHandlers for OSC 8 hyperlinks (window.LeksahOscLinks): a hover
   -- tooltip with the URL, and click-to-open for http(s) links.
@@ -2025,17 +2270,6 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- The colour palette (all --leksah-* tokens, dark + light) goes in first, so
   -- every stylesheet below resolves them; see "IDE.Web.Theme".
   metaLog "boot: helper JS eval'd, entering mainWidgetWithCss"
-  -- This window's lifetime ("IDE.Web.WindowScope"): the native close path
-  -- closes it ('closeWindowNetwork'), which unsubscribes the network from the
-  -- shared state and ends its frame loop.
-  scope <- liftIO newWindowScope
-  liftIO $ registerWindowScope (case wid of WindowId n -> n) scope
-  -- (and which browser connection it is, for the warp front end: a reload
-  -- retires the window — 'IDE.Web.WindowScope.connectionClosed')
-#if !defined(ghcjs_HOST_OS)
-  connCtx <- askJSM
-  liftIO $ registerContextWindow (contextId connCtx) scope
-#endif
   -- GUARDED attach ("IDE.Web.Attach"): reflex-dom's own frame loop has no
   -- exception handler, so anything escaping a performEvent/dyn body would
   -- end async event processing for this window — a frozen UI that still
@@ -2046,7 +2280,7 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- frame-thread IO is supposed to be total.  The message arrives ready to
   -- log ("FRAME ABORTED …" / "WINDOW BUILD FAILED …"), tagged here with the
   -- window it belongs to.
-  mainWidgetWithCssGuarded scope
+  mainWidgetWithCssGuarded scope remote
       (\msg -> do
           wlog wid msg
           appNote app (T.pack msg <> " — please report this."))
@@ -2058,7 +2292,7 @@ jsMain showMenubar macTitlebar mbWid app = do
       -- cell write reaches each window as an async trigger fire into its own
       -- frame queue, so no cross-window lock or serialize dance exists.
       ctx <- newCtx app wid
-      appActionE <- main showMenubar macTitlebar wid ctx
+      appActionE <- main showMenubar' macTitlebar' wid ctx
       performEvent_ $ ffor appActionE $ \act -> do
           wlog wid "ENTER appAction"
           liftIO (act app)
@@ -2131,6 +2365,12 @@ jsMain showMenubar macTitlebar mbWid app = do
               _ -> return ())
 #endif
       return ()
+#if !defined(ghcjs_HOST_OS)
+  -- The window is built and its frame loop running: log what that cost a
+  -- browser page on the wire ("IDE.Web.WarpJSaddle"; nothing for the native
+  -- windows, which don't use the websocket).
+  notePageBuilt
+#endif
   liftIO $ threadDelay 1000000000
 
 #if !defined(ghcjs_HOST_OS)
@@ -2141,6 +2381,10 @@ indexHtml = BS.unlines
     [ "<!DOCTYPE html>"
     , "<html>"
     , "<head>"
+    , "<meta charset=\"utf-8\">"
+    -- A phone (the Leksah iOS/Android apps) lays out a page with no viewport
+    -- 980 px wide, so narrow mode never came on.  Desktops ignore it.
+    , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no\">"
     , "<title>JSaddle</title>"
     , "</head>"
     , "<body>"
@@ -2161,6 +2405,49 @@ indexHtml = BS.unlines
 -- fresh boot to a 100% CPU halt — 'nub' (now an ordered-set dedup) and the
 -- sheer size of the result, which is marshalled into JS wholesale for the
 -- terminal link index.  Hence 'enumFileLimit'.
+-- | What a page's terminal link provider is given of the project files
+-- (@LeksahTermLinks.setProjectFiles@): for each project root, a line
+-- @=ROOT@ and then its entries down to two levels — a file at that depth,
+-- or the first two components of a deeper path with a trailing @/@ — and
+-- last a line @*EXT,EXT,…@ of the file extensions in use.  Enough to turn
+-- most non-project paths away on the page, and to settle shallow ones; the
+-- rest are asked of 'resolveLinkToken'.
+linkOutline :: [FilePath] -> [FilePath] -> Text
+linkOutline roots files = T.intercalate "\n" $
+       concat [ T.pack ('=' : r) : map T.pack (S.toAscList ks) | (r, ks) <- M.toAscList byRoot ]
+    ++ [ "*" <> T.intercalate "," (map T.pack (S.toAscList exts)) ]
+  where
+    -- longest first, so a project nested in another is its own root
+    rs = map snd . sort $ [ (negate (length r), r) | r <- nubOrd (map dropTrailingPathSeparator roots) ]
+    rootOf f = find (\r -> (r <> "/") `isPrefixOf` f) rs
+    byRoot = M.fromListWith S.union
+      [ (r, S.singleton (key2 (drop (length r + 1) f))) | f <- files, Just r <- [rootOf f] ]
+    key2 rel = case break (== '/') rel of
+      (a, '/' : rest) -> case break (== '/') rest of
+        (b, '/' : _) -> a <> "/" <> b <> "/"
+        _            -> rel
+      _ -> rel
+    exts = S.fromList [ drop 1 e | f <- files, let e = takeExtension f, length e > 1 ]
+
+-- | A path in terminal output, resolved to the project file it names (the
+-- same rules the page used when it held the whole list): a path with a @/@
+-- is the first file it is, or
+-- is the end of; a bare file name only if exactly one file has it.  The map
+-- is the project files by file name.
+--
+-- The token arrives as the page normalised it ('norm' in 'termLinksJs':
+-- one leading @./@, or a diff's @a/@ \/ @b/@, already gone).  Stripping
+-- again here lost a real directory named @a@ or @b@ (@+++ b/b/src/Foo.hs@).
+resolveLinkToken :: Map FilePath [FilePath] -> String -> Maybe FilePath
+resolveLinkToken idx tok
+  | null tok  = Nothing
+  | '/' `elem` tok = find (\c -> c == tok || ('/' : tok) `isSuffixOf` c) cands
+  | otherwise = case cands of
+      [c] -> Just c
+      _   -> Nothing
+  where
+    cands = M.findWithDefault [] (takeFileName tok) idx
+
 enumerateWorkspaceFiles :: Bool -> Bool -> [FilePath] -> IO [FilePath]
 #if defined(ghcjs_HOST_OS)
 -- Browser demo: enumerate the mock tree (window.leksahDemoFiles).  Feeds the
@@ -2269,6 +2556,108 @@ capped fs
   where
     (kept, dropped) = splitAt enumFileLimit fs
 
+-- | The project files, as every window shares them ('requestWorkspaceFiles').
+-- Kept once for the whole process: as Strings the paths are ~24 bytes a
+-- character (~40 MB here), and each window — a phone, every time it
+-- connected — used to list the workspace and keep a copy of its own.
+data WsFiles = WsFiles
+  { wfKey     :: WsFilesKey               -- ^ what it was listed for
+  , wfSeq     :: Int                      -- ^ newer listings have higher numbers
+  , wfStarted :: UTCTime                  -- ^ when the listing began
+  , wfFiles   :: [FilePath]               -- ^ as 'enumerateWorkspaceFiles' lists them
+  , wfIndex   :: Map FilePath [FilePath]  -- ^ the same by file name, for 'resolveLinkToken'
+  }
+
+-- | What a listing depends on: the package dirs, show hidden, show ignored.
+type WsFilesKey = ([FilePath], Bool, Bool)
+
+-- | The latest listing, the listings under way (by key, when each began),
+-- and the last sequence number given.
+data WsCache = WsCache
+  { wcLatest  :: Maybe WsFiles
+  , wcRunning :: Map WsFilesKey UTCTime
+  , wcSeq     :: Int
+  }
+
+{-# NOINLINE wsFilesCache #-}
+wsFilesCache :: IORef WsCache
+wsFilesCache = unsafePerformIO (newIORef (WsCache Nothing M.empty 0))
+
+-- | The windows to hand a new listing to ('subscribeWorkspaceFiles').
+{-# NOINLINE wsFilesSubs #-}
+wsFilesSubs :: IORef (Int, Map Int (WsFiles -> IO ()))
+wsFilesSubs = unsafePerformIO (newIORef (0, M.empty))
+
+-- | Be handed every new listing; returns the unsubscribe.  A window takes
+-- only listings for its own key and newer than the one it has ('wfSeq'):
+-- deliveries from different threads can arrive out of order.
+subscribeWorkspaceFiles :: (WsFiles -> IO ()) -> IO (IO ())
+subscribeWorkspaceFiles h = do
+  k <- atomicModifyIORef' wsFilesSubs $ \(n, m) -> ((n + 1, M.insert n h m), n)
+  return . atomicModifyIORef' wsFilesSubs $ \(n, m) -> ((n, M.delete k m), ())
+
+-- | How long a listing may take before it is given up on: a remote one is
+-- ssh round trips, and a host gone to sleep must not leave every window
+-- without project files.
+wsListTimeout :: Int
+wsListTimeout = 120 * 1000000
+
+-- | A listing for @key@ begun no earlier than @notBefore@, handed to
+-- @deliver@.  The latest serves if it is fresh enough; else one under way
+-- for the key that is, whose result every window is handed when it is done;
+-- else a new one is started.  The listing itself runs outside any lock, and
+-- goes to every subscribed window.  One that finds the same files as the
+-- latest hands round the latest's list and index (with the new time), so no
+-- window ends up holding an old copy beside a new one.
+requestWorkspaceFiles :: String -> UTCTime -> WsFilesKey -> (WsFiles -> IO ()) -> IO ()
+requestWorkspaceFiles who notBefore key@(dirs, h, i) deliver = do
+  now <- getCurrentTime
+  act <- atomicModifyIORef' wsFilesCache $ \c -> case (wcLatest c, M.lookup key (wcRunning c)) of
+    (Just wf, _) | wfKey wf == key, wfStarted wf >= notBefore -> (c, Left (Just wf))
+    (_, Just started) | started >= notBefore -> (c, Left Nothing)
+    _ -> (c { wcRunning = M.insert key now (wcRunning c) }, Right ())
+  case act of
+    Left (Just wf) -> do
+      IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files shared: " <> show (length (wfFiles wf))
+      deliver wf
+    Left Nothing ->
+      IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files: joining the listing under way"
+    Right () -> do
+      r <- try . timeout wsListTimeout $ do
+        fs <- enumerateWorkspaceFiles h i dirs
+        _ <- evaluate (length fs)
+        return fs
+      case r of
+        Right (Just fs) -> do
+          -- Compared, and the index built, here: off the frame thread.
+          prev <- wcLatest <$> readIORef wsFilesCache
+          let same = case prev of
+                Just p | wfKey p == key, wfFiles p == fs -> Just p
+                _ -> Nothing
+              index = maybe (M.fromListWith (flip (++)) [ (takeFileName f, [f]) | f <- fs ]) wfIndex same
+          _ <- evaluate (M.size index)
+          wf <- atomicModifyIORef' wsFilesCache $ \c ->
+            let wf = WsFiles key (wcSeq c + 1) now (maybe fs wfFiles same) index
+                newer = maybe True ((< now) . wfStarted) (wcLatest c)
+            in ( c { wcLatest = if newer then Just wf else wcLatest c
+                   , wcRunning = M.delete key (wcRunning c)
+                   , wcSeq = wcSeq c + 1 }
+               , wf )
+          IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files "
+              <> maybe "enumerated" (const "listed, unchanged") same <> ": " <> show (length fs)
+          mapM_ ($ wf) . M.elems . snd =<< readIORef wsFilesSubs
+        failed -> do
+          atomicModifyIORef' wsFilesCache $ \c -> (c { wcRunning = M.delete key (wcRunning c) }, ())
+          IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project file listing failed: " <> case failed of
+            Left (e :: SomeException) -> show e
+            _ -> "timed out after " <> show (wsListTimeout `div` 1000000) <> "s"
+
+-- | How old a listing a newly built window takes: local files have no
+-- watcher, so a window built later than this (a new window, a phone
+-- reconnecting) lists afresh and sees files added since.
+wsFilesMaxAge :: NominalDiffTime
+wsFilesMaxAge = 60
+
 #if !defined(ghcjs_HOST_OS)
 startJSaddle :: Int -> (ByteString -> ByteString -> JSM () -> IO ()) -> JSM () -> IO ()
 startJSaddle p runJs jsm = do
@@ -2279,21 +2668,46 @@ startJSaddle p runJs jsm = do
   -- wouldn't report the chosen port back).
   (actualPort, runServer) <-
     if p > 0
-      then return (p, \app -> runSettings (setPort p (setTimeout 3600 defaultSettings)) app)
+      then return (p, serveLeksah p)
       else do
         s <- socket AF_INET Stream defaultProtocol
         setSocketOption s ReuseAddr 1
         bind s (SockAddrInet 0 (tupleToHostAddress (127,0,0,1)))
         listen s 1024
         pn <- socketPort s
-        return (fromIntegral pn, \app -> runSettingsSocket (setTimeout 3600 defaultSettings) s app)
+        -- The remote-access listener as well, on the usual port's
+        -- 'remotePort', as soon as the predecessor lets go of it.
+        return (fromIntegral pn, \app -> do
+          rtid <- forkIO (serveRemoteWhenFree leksahPort app)
+          runSettingsSocket (setTimeout 3600 defaultSettings) s (localGate app)
+            `finally` killThread rtid)
   -- ghci mode: killing the warp thread closes the listener (warp brackets the
   -- bind), so a fresh :main after :reload can rebind it.
+  -- Watched ('IDE.Web.WarpJSaddle'): a phone on the remote-access port is a
+  -- browser connection, and its window must retire when it goes.
+  --
+  -- Compressed (permessage-deflate, when the browser offers it): jsaddle's
+  -- batches are JSON, a full window's build is megabytes of it, and a phone
+  -- gets it over Wi-Fi.  The native windows don't use this socket at all.
+  remotePage <- remoteIndexHtml <$> bundleUrls dataDir
   warpTid <- forkIO $ runServer =<<
-    jsaddleOr defaultConnectionOptions
+    jsaddleOrWatched defaultConnectionOptions
+                { connectionCompressionOptions =
+                    PermessageDeflateCompression defaultPermessageDeflate }
               (addDebugMenu >> jsm >> syncPoint)
               (\req sendResponse ->
         case (W.requestMethod req, W.pathInfo req) of
+            -- A phone on the remote-access port (the only HTTPS listener):
+            -- a plain browser page, so it must load jsaddle's websocket
+            -- runtime itself.  The native windows get that injected, which
+            -- is why 'indexHtml' has no script tag, and a phone given it saw
+            -- an empty black page.
+            ("GET", []) | W.isSecure req ->
+                 sendResponse
+                    $ W.responseLBS H.status200
+                        [ ("Content-Type", "text/html; charset=utf-8")
+                        , ("Cache-Control", "no-store") ]
+                    (LBS.fromStrict remotePage)
             -- Front ends that NAVIGATE to the server instead of injecting the
             -- index HTML natively (webview2) land here.
             ("GET", []) ->
@@ -2331,11 +2745,171 @@ startJSaddle p runJs jsm = do
   metaLog $ "boot: startJSaddle server up on port " <> show actualPort <> ", handing to front end"
   runJs indexHtml ("http://127.0.0.1:" <> encodeUtf8 (T.pack $ show actualPort)) jsm
 
+-- | The page a phone gets (the HTTPS remote-access port): the browser index
+-- page ('IDE.Web.WarpJSaddle.indexHtml', which loads jsaddle.js) with
+-- 'reconnectJs' first.
+--
+-- It also loads the editor and terminal bundles ('pageBundles', about 1.8 MB)
+-- itself, before jsaddle.js starts the connection: as files they are cached
+-- by the phone, where sent through the websocket they came again on every
+-- launch, reconnect and reload.  Each URL carries its file's version
+-- ('bundleUrls'), so a rebuilt leksah is never served a stale copy.
+remoteIndexHtml :: [Text] -> ByteString
+remoteIndexHtml bundles = encodeUtf8 $ T.unlines $
+  [ "<!DOCTYPE html>"
+  , "<html>"
+  , "<head>"
+  , "<meta charset=\"utf-8\">"
+  , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no\">"
+  , "<title>Leksah</title>"
+  , "<script>" <> reconnectJs <> "</script>"
+  , "</head>"
+  , "<body>"
+  , "</body>"
+  ] <>
+  [ "<script src=\"" <> u <> "\"></script>" | u <- bundles ] <>
+  [ "<script>window.leksahBundlesPreloaded = true;</script>" | not (null bundles) ] <>
+  [ "<script src=\"/jsaddle.js\"></script>"
+  , "</html>"
+  ]
+
+-- | The editor and terminal bundles every page needs before leksah builds
+-- it, in load order, relative to the data dir:
+--
+-- * CodeMirror 6 (@window.LeksahCM@); it injects its own styles, the editor
+--   theme included, at runtime, so there is no CSS to load;
+-- * xterm.js and its addons, as globals (@Terminal@, @FitAddon@, …):
+--   unicode11 because xterm.js defaults to Unicode 6, where emoji measure
+--   width 1 and misalign everything after them (modern apps and tmux assume
+--   2); image for SIXEL, iTerm2 OSC 1337 and kitty graphics (a program in a
+--   tmux pane wraps them in tmux's DCS passthrough, which
+--   "IDE.Web.KittyGraphics" unwraps on the way in, and serves the
+--   transmission media the addon can't); clipboard for OSC 52, so vim and
+--   tmux copy-mode, over ssh too, can set the system clipboard.
+pageBundles :: [FilePath]
+pageBundles =
+  [ "cm6/leksah-cm6.js"
+  , "xterm/xterm.js"
+  , "xterm/addon-fit.js"
+  , "xterm/addon-webgl.js"
+  , "xterm/addon-unicode11.js"
+  , "xterm/addon-search.js"
+  , "xterm/addon-image.js"
+  , "xterm/addon-clipboard.js"
+  ]
+
+-- | 'pageBundles' as URLs on leksah's own server, each with a version query
+-- from the file's size and modification time.  The static server ignores
+-- the query, and sends these with a year's max-age, so the query is what
+-- makes a phone fetch a bundle again after it changes.
+bundleUrls :: FilePath -> IO [Text]
+bundleUrls dataDir = forM pageBundles $ \b -> do
+  let f = dataDir </> b
+  size <- getFileSize f
+  mtime <- getModificationTime f
+  let stamp = show size <> "-" <> show (floor (utcTimeToPOSIXSeconds mtime) :: Integer)
+  return $ "/" <> T.pack b <> "?v=" <> T.pack stamp
+
+-- | Keeps a phone's page connected through restarts, sleep and app switches.
+-- jsaddle.js reconnects only on an error, and its reload-on-restart needs
+-- debugWrapper, which the native app's server doesn't run, so:
+--
+-- * every websocket the page opens is watched: once an open one closes, a
+--   banner says so, the server is polled, and the page reloads when it
+--   answers (a 403 reloads too, so the app's handling of a refused phone
+--   takes over);
+-- * when the page is hidden (another app, the phone locking) it hangs up
+--   cleanly, and reloads when shown again: leksah keeps its window for it
+--   ('claimRemoteWindow');
+-- * a connection can die silently (the Mac asleep): when nothing has come
+--   for 15 s, the page checks the server answers, and reconnects if not.
+reconnectJs :: Text
+reconnectJs = T.unlines
+  [ "(function(){"
+  , "  var Native = window.WebSocket, socks = [], reloading = false, suspended = false;"
+  , "  var lastHeard = Date.now();"
+  , "  function banner(text){"
+  , "    var d = document.getElementById('leksah-reconnect');"
+  , "    if (!d) {"
+  , "      d = document.createElement('div');"
+  , "      d.id = 'leksah-reconnect';"
+  , "      d.style.cssText = 'position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:2147483647;' +"
+  , "        'padding:8px 14px;border-radius:8px;background:rgba(40,40,44,.95);color:#ddd;' +"
+  , "        'font:14px -apple-system,system-ui,sans-serif;box-shadow:0 2px 12px rgba(0,0,0,.5)';"
+  , "      (document.body || document.documentElement).appendChild(d);"
+  , "    }"
+  , "    d.textContent = text;"
+  , "  }"
+  , "  function closeAll(){"
+  , "    socks.forEach(function(ws){ try { ws.close(); } catch (e) {} });"
+  , "    socks = [];"
+  , "  }"
+  , "  function probe(timeoutMs){"
+  , "    var ctl = window.AbortController ? new AbortController() : null;"
+  , "    var t = ctl ? setTimeout(function(){ ctl.abort(); }, timeoutMs) : null;"
+  , "    return fetch('/', { cache: 'no-store', credentials: 'same-origin', signal: ctl ? ctl.signal : undefined })"
+  , "      .then(function(r){ clearTimeout(t); return r; },"
+  , "            function(e){ clearTimeout(t); throw e; });"
+  , "  }"
+  , "  function waitAndReload(){"
+  , "    if (reloading || suspended) return;"
+  , "    reloading = true;"
+  , "    closeAll();"
+  , "    banner('Reconnecting to leksah…');"
+  , "    var tries = 0;"
+  , "    (function poll(){"
+  , "      if (suspended) return;"
+  , "      probe(5000)"
+  , "        .then(function(r){ if (r.ok || r.status === 403) location.reload(); else setTimeout(poll, 1500); })"
+  , "        .catch(function(){ setTimeout(poll, Math.min(5000, 1000 + 500 * tries++)); });"
+  , "    })();"
+  , "  }"
+  , "  function Watched(url, protocols){"
+  , "    var ws = protocols === undefined ? new Native(url) : new Native(url, protocols);"
+  , "    var opened = false;"
+  , "    socks.push(ws);"
+  , "    ws.addEventListener('open', function(){ opened = true; lastHeard = Date.now(); });"
+  , "    ws.addEventListener('message', function(){ lastHeard = Date.now(); });"
+  , "    ws.addEventListener('close', function(){"
+  , "      socks = socks.filter(function(s){ return s !== ws; });"
+  , "      if (opened) waitAndReload();"
+  , "    });"
+  , "    return ws;"
+  , "  }"
+  , "  Watched.prototype = Native.prototype;"
+  , "  ['CONNECTING','OPEN','CLOSING','CLOSED'].forEach(function(k){ Watched[k] = Native[k]; });"
+  , "  window.WebSocket = Watched;"
+  , "  // Going away (another app, the phone locking): hang up cleanly, so leksah"
+  , "  // isn't left waiting on a page that can't answer, and keeps this window"
+  , "  // for when it comes back."
+  , "  window.__leksahSuspend = function(){"
+  , "    if (suspended) return;"
+  , "    suspended = true;"
+  , "    closeAll();"
+  , "  };"
+  , "  window.__leksahResume = function(){"
+  , "    if (suspended || reloading) { banner('Reconnecting to leksah…'); location.reload(); }"
+  , "  };"
+  , "  document.addEventListener('visibilitychange', function(){"
+  , "    if (document.hidden) window.__leksahSuspend(); else window.__leksahResume();"
+  , "  });"
+  , "  window.addEventListener('pagehide', function(){ window.__leksahSuspend(); });"
+  , "  // A connection can die without a word (the Mac asleep, the network gone):"
+  , "  // if nothing has come from leksah for a while, check that it answers."
+  , "  setInterval(function(){"
+  , "    if (suspended || reloading || document.hidden) return;"
+  , "    if (Date.now() - lastHeard < 15000) return;"
+  , "    probe(5000).then(function(r){ if (r.ok) lastHeard = Date.now(); else waitAndReload(); },"
+  , "                     function(){ waitAndReload(); });"
+  , "  }, 5000);"
+  , "})();"
+  ]
+
 debugJSaddle :: Int -> JSM () -> IO ()
 debugJSaddle p f = do
   dataDir <- getDataDir
   debugWrapper $ \withRefresh registerContext ->
-    runSettings (setPort p (setTimeout 3600 defaultSettings)) =<<
+    serveLeksah p =<<
       -- (leksah's jsaddleOr: a browser that reloads or closes retires its
       -- window instead of wedging every other — "IDE.Web.WarpJSaddle")
       jsaddleOrWatched defaultConnectionOptions
@@ -3486,8 +4060,9 @@ flipMirrorJs = T.unlines
   , "    items.forEach(function(it){"
   , "      var d = document.createElement('div'); var b = document.createElement('button');"
   , "      var ic = document.createElement('span');"
-  , "      ic.className = 'flip-win-icon' + (it[1] < 0 ? ' shared' : '');"
-  , "      if (it[1] >= 0) ic.style.backgroundColor = window.leksahWindowColor(it[1]);"
+  , "      ic.className = 'flip-win-icon' + (it[1] < 0 ? ' shared' : it[3] === 1 ? ' phone' : it[3] === 2 ? ' phone offline' : '');"
+  , "      if (it[1] >= 0){ if (it[3] === 2) ic.style.borderColor = window.leksahWindowColor(it[1]);"
+  , "                       else ic.style.backgroundColor = window.leksahWindowColor(it[1]); }"
   , "      b.appendChild(ic);"
   , "      if (it[2]){ var ti = document.createElement('img');"
   -- tree-window icons carry a meaningful alert colour → exempt from the swap.
@@ -3846,6 +4421,375 @@ leksahTmuxJs = T.unlines
 -- centre, clamped to the pane box.  Reports pass through untouched until
 -- setCellPx has arrived, and whenever the terminal is not in SGR_PIXELS
 -- encoding (cell coordinates mean the same thing in both worlds).
+-- | The terminal key bar (window.LeksahKeyBar): on a touch screen in narrow
+-- mode (the Leksah phone apps), while a terminal is on screen, a row of keys
+-- a phone keyboard lacks sits at the bottom: show/hide the keyboard, Esc,
+-- Tab, a sticky Ctrl (applies to the next key, from the bar or the
+-- keyboard), arrows that repeat while held, and Enter.  The layout follows
+-- the phone terminal apps people know (Termux's extra keys, Blink's smart
+-- keys, Termius's keyboard toolbar).
+--
+-- Plain JS on purpose: iOS raises the keyboard only for a focus() made
+-- inside a real tap, which a jsaddle round trip is not.  The keys feed the
+-- terminal with xterm's @input@, so they take the same onData path as typing
+-- ('terminalMouseScaleJs' registers each terminal and applies the sticky
+-- Ctrl).  The page is kept above the bar, and above the keyboard
+-- (visualViewport).
+terminalKeyBarJs :: Text
+terminalKeyBarJs = T.unlines
+  [ "window.LeksahKeyBar = (function(){"
+  , "  if (window.LeksahKeyBar) return window.LeksahKeyBar;"
+  , "  var root = document.documentElement;"
+  , "  var touch = /\\bLeksahRemote\\//.test(navigator.userAgent)"
+  , "    || (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);"
+  , "  var terms = [], last = null, ctrl = false, sending = false, bar = null, barCss = null, ctrlKey = null, kbKey = null;"
+  , "  var BAR_H = 44;"
+  , "  function visible(t){"
+  , "    var el = t && t.element;"
+  , "    if (!el || !el.isConnected) return false;"
+  , "    var r = el.getBoundingClientRect();"
+  , "    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;"
+  , "  }"
+  , "  function target(){"
+  , "    if (last && visible(last)) return last;"
+  , "    for (var i = 0; i < terms.length; i++) if (visible(terms[i])) return terms[i];"
+  , "    return null;"
+  , "  }"
+  , "  function register(term){"
+  , "    if (terms.indexOf(term) >= 0) return;"
+  , "    terms.push(term);"
+  , "    var ta = term.textarea;"
+  , "    if (ta) ta.addEventListener('focus', function(){ last = term; update(); });"
+  , "    if (term.element) term.element.addEventListener('pointerdown', function(){ last = term; }, true);"
+  , "    // A tap on the terminal brings up the keyboard, as in Termius and Blink"
+  , "    // (a drag scrolls instead).  On touchend: iOS shows the keyboard only for"
+  , "    // a focus() made inside the tap itself."
+  , "    if (touch && term.element) {"
+  , "      var x0 = 0, y0 = 0, moved = false;"
+  , "      term.element.addEventListener('touchstart', function(e){"
+  , "        var t = e.touches[0]; x0 = t.clientX; y0 = t.clientY; moved = e.touches.length > 1;"
+  , "      }, { passive: true });"
+  , "      term.element.addEventListener('touchmove', function(e){"
+  , "        var t = e.touches[0];"
+  , "        if (Math.abs(t.clientX - x0) > 10 || Math.abs(t.clientY - y0) > 10) moved = true;"
+  , "      }, { passive: true });"
+  , "      term.element.addEventListener('touchend', function(e){"
+  , "        last = term;"
+  -- A tap on a file name (or URL) follows the link instead: no keyboard,
+  -- and preventDefault keeps the tap's mouse events (and focus) from xterm.
+  , "        if (!moved && window.LeksahTermLinks && window.LeksahTermLinks.tap"
+  , "            && window.LeksahTermLinks.tap(term, x0, y0)){ e.preventDefault(); return; }"
+  , "        if (!moved && !keyboardUp()) showKeyboard(term);"
+  , "        setTimeout(update, 300);"
+  , "      });"
+  , "    }"
+  , "  }"
+  , "  var ctrlMap = { '@':0, ' ':0, '[':27, '\\\\':28, ']':29, '^':30, '_':31, '?':127 };"
+  , "  function filter(term, d){"
+  , "    if (sending || !ctrl || d.length !== 1) return d;"
+  , "    var c = d.charCodeAt(0), out = null;"
+  , "    if (c >= 97 && c <= 122) out = c - 96;"
+  , "    else if (c >= 65 && c <= 90) out = c - 64;"
+  , "    else if (d in ctrlMap) out = ctrlMap[d];"
+  , "    setCtrl(false);"
+  , "    return out === null ? d : String.fromCharCode(out);"
+  , "  }"
+  , "  function setCtrl(on){"
+  , "    ctrl = on;"
+  , "    if (ctrlKey) ctrlKey.classList.toggle('on', on);"
+  , "  }"
+  , "  function send(d){"
+  , "    var t = target(); if (!t) return;"
+  , "    sending = true;"
+  , "    try { t.input(d, true); } finally { sending = false; }"
+  , "  }"
+  , "  function arrow(k){"
+  , "    var t = target();"
+  , "    var app = t && t.modes && t.modes.applicationCursorKeysMode;"
+  , "    var code = { up:'A', down:'B', right:'C', left:'D' }[k];"
+  , "    if (ctrl) { setCtrl(false); return '\\x1b[1;5' + code; }"
+  , "    return (app ? '\\x1bO' : '\\x1b[') + code;"
+  , "  }"
+  , "  // Is the on-screen keyboard up?  Not \"is the terminal focused\": iOS lets"
+  , "  // a page focus the terminal without showing the keyboard (leksah focuses"
+  , "  // the active pane itself), so measure the keyboard instead: it takes the"
+  , "  // bottom of the visual viewport (iOS), or shrinks the whole page (Android,"
+  , "  // adjustResize).  fullH is the tallest seen at this width."
+  , "  var fullH = 0, fullW = 0;"
+  , "  function keyboardUp(){"
+  , "    var vv = window.visualViewport;"
+  , "    var h = vv ? vv.height : window.innerHeight;"
+  , "    if (window.innerWidth !== fullW) { fullW = window.innerWidth; fullH = 0; }"
+  , "    fullH = Math.max(fullH, h, window.innerHeight);"
+  , "    return fullH - h > 120;"
+  , "  }"
+  , "  // Show the keyboard for terminal t.  Must run inside a tap.  A terminal"
+  , "  // already focused (without a keyboard) has to lose the focus first: a"
+  , "  // focus() on the focused element shows nothing."
+  , "  function showKeyboard(t){"
+  , "    if (t.textarea && document.activeElement === t.textarea) t.textarea.blur();"
+  , "    t.focus();"
+  , "  }"
+  , "  // A bar key.  On a touch screen it works on touch events, with"
+  , "  // preventDefault on touchstart: that keeps the terminal's focus, and so"
+  , "  // the keyboard, where it is (on iOS a pointerdown preventDefault does not;"
+  , "  // the textarea lost focus the moment a finger landed on the bar)."
+  , "  // opts.repeat: repeats while held.  opts.tap(wasUp): acts when the tap"
+  , "  // ends, told whether the keyboard was up when it began; iOS shows the"
+  , "  // keyboard only for a focus() made inside the tap itself."
+  , "  function key(label, title, act, opts){"
+  , "    opts = opts || {};"
+  , "    var b = document.createElement('button');"
+  , "    b.type = 'button'; b.textContent = label; b.title = title;"
+  , "    b.setAttribute('aria-label', title);"
+  , "    b.tabIndex = -1;"
+  , "    var timer = null, rep = null, wasUp = false;"
+  , "    function stop(){ clearTimeout(timer); clearInterval(rep); timer = rep = null; b.classList.remove('down'); }"
+  , "    function start(){"
+  , "      wasUp = keyboardUp();"
+  , "      b.classList.add('down');"
+  , "      if (opts.tap) return;"
+  , "      act();"
+  , "      if (opts.repeat) timer = setTimeout(function(){ rep = setInterval(act, 70); }, 400);"
+  , "    }"
+  , "    function end(){"
+  , "      var tapped = b.classList.contains('down');"
+  , "      stop();"
+  , "      if (opts.tap && tapped) opts.tap(wasUp);"
+  , "    }"
+  , "    if ('ontouchstart' in window) {"
+  , "      b.addEventListener('touchstart', function(e){ e.preventDefault(); start(); }, { passive: false });"
+  , "      b.addEventListener('touchend', function(e){ e.preventDefault(); end(); }, { passive: false });"
+  , "      b.addEventListener('touchcancel', stop);"
+  , "    } else {"
+  , "      b.addEventListener('mousedown', function(e){ e.preventDefault(); start(); });"
+  , "      b.addEventListener('mouseup', end);"
+  , "      b.addEventListener('mouseleave', stop);"
+  , "    }"
+  , "    return b;"
+  , "  }"
+  , "  function build(){"
+  , "    var st = document.createElement('style');"
+  , "    st.textContent ="
+  , "      'html.leksah-keybar{height:var(--leksah-vvh,100%) !important}' +"
+  , "      'html.leksah-keybar .leksah{height:calc(100% - ' + BAR_H + 'px) !important}' +"
+  , "      '#leksah-keybar{position:fixed;left:0;right:0;height:' + BAR_H + 'px;z-index:900;display:none;' +"
+  , "        // Centred, with room at both ends: an iPhone's rounded corners make"
+  , "        // keys at the very edges hard to press."
+  , "        'box-sizing:border-box;justify-content:center;gap:3px;' +"
+  , "        'padding:4px max(28px, env(safe-area-inset-right,0px)) calc(4px + env(safe-area-inset-bottom,0px)) max(28px, env(safe-area-inset-left,0px));' +"
+  , "        'background:var(--leksah-surface,#222);border-top:1px solid var(--leksah-border-control,#444);' +"
+  , "        'overflow-x:auto;-webkit-user-select:none;user-select:none;touch-action:manipulation}' +"
+  , "      'html.leksah-keybar #leksah-keybar{display:flex}' +"
+  , "      '#leksah-keybar button{flex:0 1 38px;min-width:28px;height:100%;padding:0;border-radius:6px;' +"
+  , "        'border:1px solid var(--leksah-border-control,#555);background:var(--leksah-bg-sunken,#333);' +"
+  , "        'color:var(--leksah-fg,#ddd);font:15px -apple-system,system-ui,sans-serif;touch-action:manipulation}' +"
+  , "      '#leksah-keybar button.down,#leksah-keybar button.on{background:var(--leksah-accent,#3a6ea5);color:#fff}' +"
+  , "      '#leksah-keybar .gap{flex:0 0 6px}';"
+  , "    st.id = 'leksah-keybar-css'; barCss = st;"
+  , "    document.head.appendChild(st);"
+  , "    bar = document.createElement('div');"
+  , "    bar.id = 'leksah-keybar';"
+  , "    kbKey = key('⌨︎', 'Show or hide the keyboard', null, { tap: function(wasUp){"
+  , "      var t = target(); if (!t) return;"
+  , "      if (wasUp) { if (document.activeElement) document.activeElement.blur(); }"
+  , "      else showKeyboard(t);"
+  , "      setTimeout(update, 300);"
+  , "    } });"
+  , "    ctrlKey = key('Ctrl', 'Control: applies to the next key', function(){ setCtrl(!ctrl); });"
+  , "    var gap = function(){ var s = document.createElement('span'); s.className = 'gap'; return s; };"
+  , "    [ kbKey,"
+  , "      key('Esc', 'Escape', function(){ setCtrl(false); send('\\x1b'); }),"
+  , "      key('Tab', 'Tab', function(){ setCtrl(false); send('\\t'); }),"
+  , "      ctrlKey,"
+  , "      gap(),"
+  , "      key('←', 'Left',  function(){ send(arrow('left')); },  { repeat: true }),"
+  , "      key('↑', 'Up',    function(){ send(arrow('up')); },    { repeat: true }),"
+  , "      key('↓', 'Down',  function(){ send(arrow('down')); },  { repeat: true }),"
+  , "      key('→', 'Right', function(){ send(arrow('right')); }, { repeat: true }),"
+  , "      gap(),"
+  , "      key('⏎', 'Enter', function(){ setCtrl(false); send('\\r'); })"
+  , "    ].forEach(function(b){ bar.appendChild(b); });"
+  , "    document.body.appendChild(bar);"
+  , "  }"
+  , "  // Shown in narrow mode on a touch screen while a terminal is on screen;"
+  , "  // the page then ends above the bar, and above the on-screen keyboard."
+  , "  function update(){"
+  , "    if (!touch) return;"
+  , "    if (!bar) { if (!document.body) return; build(); }"
+  , "    // The page's own build replaces the body's children, and each new"
+  , "    // connection rewrites <head> (this script, run once per page, outlives"
+  , "    // a reconnect): put the bar and its stylesheet back."
+  , "    if (!bar.isConnected && document.body) document.body.appendChild(bar);"
+  , "    if (!barCss.isConnected && document.head) document.head.appendChild(barCss);"
+  , "    var on = root.classList.contains('leksah-narrow') && !!target();"
+  , "    root.classList.toggle('leksah-keybar', on);"
+  , "    var vv = window.visualViewport;"
+  , "    var h = vv ? vv.height : window.innerHeight;"
+  , "    var top = vv ? vv.offsetTop : 0;"
+  , "    root.style.setProperty('--leksah-vvh', Math.round(h) + 'px');"
+  , "    bar.style.top = Math.round(top + h - BAR_H) + 'px';"
+  , "    if (kbKey) kbKey.classList.toggle('on', keyboardUp());"
+  , "  }"
+  , "  if (touch) {"
+  , "    if (window.visualViewport) {"
+  , "      window.visualViewport.addEventListener('resize', update);"
+  , "      window.visualViewport.addEventListener('scroll', update);"
+  , "    }"
+  , "    document.addEventListener('focusout', function(){ setTimeout(update, 100); });"
+  , "    setInterval(update, 700);"
+  , "  }"
+  , "  // For diagnosis (leksah-cmd js eval 'JSON.stringify(LeksahKeyBar.state())')."
+  , "  function state(){"
+  , "    return { touch: touch, terms: terms.length, visible: terms.filter(visible).length,"
+  , "             target: !!target(), narrow: root.classList.contains('leksah-narrow'),"
+  , "             shown: root.classList.contains('leksah-keybar'), built: !!bar,"
+  , "             keyboard: keyboardUp() };"
+  , "  }"
+  , "  return { register: register, filter: filter, update: update, state: state };"
+  , "})();"
+  ]
+
+-- | window.LeksahTreeZoom: pinch to zoom the Workspace and tmux trees (two
+-- fingers on a touch screen, a trackpad pinch, or a ctrl-wheel), each tree by
+-- its own factor, kept per device in localStorage.  A touch-only display
+-- starts them at 120%, for rows big enough to tap.
+-- The CSS that applies the factors is in "IDE.Web.Layout".
+treeZoomJs :: Text
+treeZoomJs = T.unlines
+  [ "(function(){"
+  , "  if (window.LeksahTreeZoom) return;"
+  , "  // The trees that zoom, by the class of their .leksah-nav root.  Each has"
+  , "  // its own zoom, kept per device (localStorage), and applied by CSS"
+  , "  // (Layout.hs) as --leksah-tree-zoom-NAME on the root's children."
+  , "  var TREES = ['workspace', 'terminals'];"
+  , "  var MIN = 0.6, MAX = 2.5;"
+  , "  // A touch-only display (a phone, a tablet without a trackpad) starts a"
+  , "  // little larger: rows sized for a mouse are hard to tap.  WKWebView on an"
+  , "  // iPhone does not always say \"(any-hover: none)\", so the phone app's"
+  , "  // user-agent tag (LeksahRemote/) on a touch screen counts too."
+  , "  function mq(q){ return !!(window.matchMedia && window.matchMedia(q).matches); }"
+  , "  var touchOnly = mq('(any-hover: none)') || mq('(hover: none) and (pointer: coarse)') ||"
+  , "    (/LeksahRemote\\//.test(navigator.userAgent) && navigator.maxTouchPoints > 0);"
+  , "  var DEFAULT = touchOnly ? 1.2 : 1;"
+  , "  var root = document.documentElement;"
+  , "  var cur = {};"
+  , "  function clamp(z){ return Math.min(MAX, Math.max(MIN, z)); }"
+  , "  function storeKey(name){ return 'leksahTreeZoom.' + name; }"
+  , "  function stored(name){"
+  , "    var v = NaN;"
+  , "    try { v = parseFloat(localStorage.getItem(storeKey(name))); } catch (e) {}"
+  , "    return (isFinite(v) && v > 0) ? clamp(v) : DEFAULT;"
+  , "  }"
+  , "  function save(name){"
+  , "    try {"
+  , "      if (Math.abs(cur[name] - DEFAULT) < 0.005) localStorage.removeItem(storeKey(name));"
+  , "      else localStorage.setItem(storeKey(name), String(cur[name]));"
+  , "    } catch (e) {}"
+  , "  }"
+  , "  function apply(name){"
+  , "    root.style.setProperty('--leksah-tree-zoom-' + name, String(Math.round(cur[name] * 1000) / 1000));"
+  , "  }"
+  , "  TREES.forEach(function(name){ cur[name] = stored(name); apply(name); });"
+  , ""
+  , "  function treeOf(el){"
+  , "    var nav = el && el.closest ? el.closest('.leksah-nav') : null;"
+  , "    if (!nav) return null;"
+  , "    for (var i = 0; i < TREES.length; i++)"
+  , "      if (nav.classList.contains(TREES[i])) return { name: TREES[i], el: nav };"
+  , "    return null;"
+  , "  }"
+  , "  // Zoom one tree, keeping the row at clientY where it is.  clientY and the"
+  , "  // tree's rectangle are in visual pixels, its scrollTop in pixels before"
+  , "  // the window's own zoom (--leksah-zoom on <html>), hence the division."
+  , "  function zoomTo(tree, z, clientY){"
+  , "    z = clamp(z);"
+  , "    var old = cur[tree.name];"
+  , "    if (Math.abs(z - old) < 0.001) return;"
+  , "    var page = parseFloat(getComputedStyle(root).getPropertyValue('--leksah-zoom')) || 1;"
+  , "    var r = tree.el.getBoundingClientRect();"
+  , "    var y = Math.max(0, clientY - r.top) / page, top = tree.el.scrollTop;"
+  , "    cur[tree.name] = z;"
+  , "    apply(tree.name);"
+  , "    tree.el.scrollTop = (top + y) * (z / old) - y;"
+  , "  }"
+  , ""
+  , "  // Two fingers on a touch screen."
+  , "  var pinch = null;"
+  , "  function span(t){"
+  , "    var dx = t[0].clientX - t[1].clientX, dy = t[0].clientY - t[1].clientY;"
+  , "    return Math.sqrt(dx * dx + dy * dy);"
+  , "  }"
+  , "  function midY(t){ return (t[0].clientY + t[1].clientY) / 2; }"
+  , "  document.addEventListener('touchstart', function(e){"
+  , "    if (e.touches.length !== 2) return;"
+  , "    var tree = treeOf(e.touches[0].target) || treeOf(e.touches[1].target);"
+  , "    if (!tree) return;"
+  , "    var d = span(e.touches);"
+  , "    if (d < 10) return;"
+  , "    pinch = { tree: tree, d0: d, z0: cur[tree.name] };"
+  , "    e.preventDefault();"
+  , "  }, { capture: true, passive: false });"
+  , "  document.addEventListener('touchmove', function(e){"
+  , "    if (!pinch || e.touches.length < 2) return;"
+  , "    e.preventDefault();"
+  , "    zoomTo(pinch.tree, pinch.z0 * span(e.touches) / pinch.d0, midY(e.touches));"
+  , "  }, { capture: true, passive: false });"
+  , "  function touchDone(e){"
+  , "    if (!pinch || e.touches.length >= 2) return;"
+  , "    save(pinch.tree.name);"
+  , "    pinch = null;"
+  , "  }"
+  , "  document.addEventListener('touchend', touchDone, true);"
+  , "  document.addEventListener('touchcancel', touchDone, true);"
+  , ""
+  , "  // A trackpad pinch: WebKit's gesture events (Safari, the Mac app), or a"
+  , "  // ctrl-wheel (what Chrome makes of a pinch).  iOS sends gesture events"
+  , "  // alongside the touches; those are ignored while a touch pinch is on."
+  , "  var gesture = null;"
+  , "  document.addEventListener('gesturestart', function(e){"
+  , "    if (pinch) return;"
+  , "    var tree = treeOf(e.target);"
+  , "    if (!tree) return;"
+  , "    gesture = { tree: tree, z0: cur[tree.name] };"
+  , "    e.preventDefault();"
+  , "  }, true);"
+  , "  document.addEventListener('gesturechange', function(e){"
+  , "    if (!gesture || pinch) return;"
+  , "    e.preventDefault();"
+  , "    zoomTo(gesture.tree, gesture.z0 * e.scale, e.clientY);"
+  , "  }, true);"
+  , "  document.addEventListener('gestureend', function(e){"
+  , "    if (!gesture) return;"
+  , "    e.preventDefault();"
+  , "    save(gesture.tree.name);"
+  , "    gesture = null;"
+  , "  }, true);"
+  , "  var wheelSave = null;"
+  , "  document.addEventListener('wheel', function(e){"
+  , "    if (!e.ctrlKey || gesture || pinch) return;"
+  , "    var tree = treeOf(e.target);"
+  , "    if (!tree) return;"
+  , "    e.preventDefault();"
+  , "    zoomTo(tree, cur[tree.name] * Math.exp(-e.deltaY / 100), e.clientY);"
+  , "    clearTimeout(wheelSave);"
+  , "    wheelSave = setTimeout(function(){ save(tree.name); }, 300);"
+  , "  }, { capture: true, passive: false });"
+  , ""
+  , "  window.LeksahTreeZoom = {"
+  , "    get: function(name){ return cur[name]; },"
+  , "    set: function(name, z){"
+  , "      if (!(name in cur)) return;"
+  , "      cur[name] = clamp(z); apply(name); save(name);"
+  , "    },"
+  , "    reset: function(name){"
+  , "      (name ? [name] : TREES).forEach(function(n){ cur[n] = DEFAULT; apply(n); save(n); });"
+  , "    },"
+  , "    touchOnly: touchOnly"
+  , "  };"
+  , "})();"
+  ]
+
 terminalMouseScaleJs :: Text
 terminalMouseScaleJs = T.unlines
   [ "window.LeksahMouseScale = (function(){"
@@ -3923,7 +4867,12 @@ terminalMouseScaleJs = T.unlines
   , "    var accel = window.__leksahWheelAccel || 1;"
   , "    return Math.pow(Math.abs(e.deltaY) / unit, accel);"
   , "  }"
-  , "  function onData(term, cb){"
+  -- cb('n:data'): n counts up from 0 per terminal, so leksah (whose async
+  -- callbacks may run out of order) can send them on in order.  SGR-pixel
+  -- mouse reports are rescaled here, before they go.
+  , "  function onData(term, cb0){"
+  , "    var seq = 0;"
+  , "    function cb(d){ if (d.indexOf('\\x1b[<') >= 0) d = rescale(term, d); cb0((seq++) + ':' + d); }"
   , "    var held = '', armed = false;"
   , "    function flush(){ armed = false; if (held) { var h = held; held = ''; cb(h); } }"
   , "    function hold(d){ held += d; if (!armed) { armed = true; requestAnimationFrame(flush); } }"
@@ -3940,7 +4889,9 @@ terminalMouseScaleJs = T.unlines
   , "      if (n > 0) { acc -= sign * n; hold(w.rep.repeat(n)); }"
   , "    }"
   , "    if (host) host.addEventListener('wheel', onWheel, { capture: true, passive: false });"
+  , "    if (window.LeksahKeyBar) window.LeksahKeyBar.register(term);"
   , "    var sub = term.onData(function(d){"
+  , "      if (window.LeksahKeyBar) d = window.LeksahKeyBar.filter(term, d);"
   , "      if (isWheel(d)) hold(d);"
   , "      else { flush(); cb(d); }"
   , "    });"
@@ -3955,7 +4906,8 @@ terminalMouseScaleJs = T.unlines
 terminalLinksJs :: Text
 terminalLinksJs = T.unlines
   [ "window.LeksahTermLinks = (function(){"
-  , "  var byBase = new Map();"
+  , "  var roots = [], outline = new Map(), exts = new Set();"
+  , "  var cache = new Map(), pending = new Map(), askSeq = 0, waiters = new Map();"
   , "  var ctrlHeld = false;"
   -- When off (a preference), the provider claims no links, so OSC 8 hyperlinks in
   -- the output aren't shadowed by our file/identifier matching.
@@ -3964,6 +4916,13 @@ terminalLinksJs = T.unlines
   , "  window.addEventListener('keydown', function(e){ if (e.key==='Control'||e.key==='Meta') ctrlHeld=true; }, true);"
   , "  window.addEventListener('keyup',   function(e){ if (e.key==='Control'||e.key==='Meta') ctrlHeld=false; }, true);"
   , "  window.addEventListener('blur',    function(){ ctrlHeld=false; }, true);"
+  -- ⌘-Tab (and the app switcher after a ⌘` flip) swallows the ⌘ keyup, which
+  -- left every word a link until the next ⌘ press.  A mouse event carries the
+  -- modifiers' real state, and hovering is what shows the links, so re-read
+  -- them on every move.
+  , "  function syncMods(e){ ctrlHeld = !!(e.ctrlKey || e.metaKey); }"
+  , "  window.addEventListener('mousemove', syncMods, true);"
+  , "  window.addEventListener('mousedown', syncMods, true);"
   -- Hover tooltip for file links: a floating box that first shows the link
   -- text, then is filled in asynchronously by the LSP round-trip (see
   -- 'onHoverFile' below and IDE.LSP.requestTerminalHover).  shownRid tracks the
@@ -4006,15 +4965,17 @@ terminalLinksJs = T.unlines
   , "    return out.join('').replace(/<br>(<(?:pre|hr))/g,'$1').replace(/(<\\/pre>|<hr>)<br>/g,'$1').replace(/(<br>)+$/,'');"
   , "  }"
   , "  function ensureTip(){"
+  -- Checked on every use, not just when the tip is first made: a new
+  -- connection rewrites <head> while this script (run once per page) lives on.
+  , "    if (!document.getElementById('leksah-hovertip-style')){"
+  , "      var st = document.createElement('style'); st.id = 'leksah-hovertip-style';"
+  , "      st.textContent = '.leksah-term-hovertip code{font-family:Menlo,Monaco,\"Courier New\",monospace;background:var(--leksah-inset-bg);border-radius:3px;padding:0 3px;font-size:11.5px;}'"
+  , "        + '.leksah-term-hovertip pre{margin:4px 0;padding:5px 8px;background:var(--leksah-inset-bg);border:1px solid var(--leksah-inset-line);border-radius:4px;font-family:Menlo,Monaco,\"Courier New\",monospace;font-size:11.5px;line-height:1.3;white-space:pre;overflow-x:hidden;}'"
+  , "        + '.leksah-term-hovertip hr{border:none;border-top:1px solid var(--leksah-inset-line);margin:5px 0;}'"
+  , "        + '.leksah-term-hovertip strong{color:var(--leksah-fg);font-weight:600;}';"
+  , "      document.head.appendChild(st);"
+  , "    }"
   , "    if (!tip){"
-  , "      if (!document.getElementById('leksah-hovertip-style')){"
-  , "        var st = document.createElement('style'); st.id = 'leksah-hovertip-style';"
-  , "        st.textContent = '.leksah-term-hovertip code{font-family:Menlo,Monaco,\"Courier New\",monospace;background:var(--leksah-inset-bg);border-radius:3px;padding:0 3px;font-size:11.5px;}'"
-  , "          + '.leksah-term-hovertip pre{margin:4px 0;padding:5px 8px;background:var(--leksah-inset-bg);border:1px solid var(--leksah-inset-line);border-radius:4px;font-family:Menlo,Monaco,\"Courier New\",monospace;font-size:11.5px;line-height:1.3;white-space:pre;overflow-x:hidden;}'"
-  , "          + '.leksah-term-hovertip hr{border:none;border-top:1px solid var(--leksah-inset-line);margin:5px 0;}'"
-  , "          + '.leksah-term-hovertip strong{color:var(--leksah-fg);font-weight:600;}';"
-  , "        document.head.appendChild(st);"
-  , "      }"
   , "      tip = document.createElement('div');"
   , "      tip.className = 'leksah-term-hovertip';"
   , "      tip.style.cssText = 'position:fixed;z-index:99999;pointer-events:none;'"
@@ -4025,8 +4986,8 @@ terminalLinksJs = T.unlines
   , "        + 'max-height:calc(60vh / var(--leksah-zoom, 1));'"
   , "        + 'white-space:normal;overflow:hidden;display:none;box-shadow:0 4px 14px var(--leksah-shadow-drop);'"
   , "        + 'font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;line-height:1.4;';"
-  , "      document.body.appendChild(tip);"
   , "    }"
+  , "    if (!tip.isConnected && document.body) document.body.appendChild(tip);"
   , "    return tip;"
   , "  }"
   , "  function showTip(ev, text){"
@@ -4048,28 +5009,89 @@ terminalLinksJs = T.unlines
   , "    if (rid !== shownRid || !tip) return;"
   , "    if (text && text.length){ tip.innerHTML = fmtTip(text); } else { hideTip(); }"
   , "  }"
-  , "  function setProjectFiles(paths){"
-  , "    byBase = new Map();"
-  , "    for (var i=0;i<paths.length;i++){"
-  , "      var p = paths[i];"
-  , "      var b = p.substring(p.lastIndexOf('/')+1);"
-  , "      var a = byBase.get(b);"
-  , "      if (a) a.push(p); else byBase.set(b,[p]);"
+  -- The page does NOT hold the workspace's file list (a phone would be sent
+  -- ~14,000 paths on every connection).  It holds an OUTLINE: each project
+  -- root ("=ROOT"), its entries down to two levels (deeper directories as
+  -- "a/b/"), and the file extensions in use ("*hs,nix,…").  'resolve' settles
+  -- from that what it can — an unknown extension, an absolute path outside the
+  -- roots or the outline, a shallow file — and the rest are asked of leksah,
+  -- which holds the full list ('resolveLinkToken'), and cached until the list
+  -- changes.
+  , "  function setProjectFiles(text){"
+  , "    roots = []; outline = new Map(); exts = new Set(); cache = new Map();"
+  , "    var cur = null, lines = text ? String(text).split('\\n') : [];"
+  , "    for (var i=0;i<lines.length;i++){"
+  , "      var l = lines[i];"
+  , "      if (l.charAt(0) === '='){ cur = new Set(); roots.push(l.slice(1)); outline.set(l.slice(1), cur); }"
+  , "      else if (l.charAt(0) === '*'){ l.slice(1).split(',').forEach(function(e){ if (e) exts.add(e); }); }"
+  , "      else if (cur && l) cur.add(l);"
   , "    }"
+  , "    roots.sort(function(a,b){ return b.length - a.length; });"
   , "  }"
-  , "  function resolve(tok){"
-  , "    if (!tok) return null;"
-  , "    if (tok.slice(0,2)==='./') tok = tok.slice(2);"
+  , "  function norm(tok){"
+  , "    if (tok.slice(0,2)==='./') return tok.slice(2);"
   -- git diff paths carry an a/ or b/ prefix (--- a/src/Foo.hs, +++ b/src/Foo.hs).
-  , "    else if (tok.slice(0,2)==='a/' || tok.slice(0,2)==='b/') tok = tok.slice(2);"
-  , "    var b = tok.substring(tok.lastIndexOf('/')+1);"
-  , "    var c = byBase.get(b);"
-  , "    if (!c || !c.length) return null;"
-  , "    if (tok.indexOf('/') >= 0){"
-  , "      for (var i=0;i<c.length;i++){ if (c[i]===tok || c[i].endsWith('/'+tok)) return c[i]; }"
+  , "    if (tok.slice(0,2)==='a/' || tok.slice(0,2)==='b/') return tok.slice(2);"
+  , "    return tok;"
+  , "  }"
+  , "  function key2(rel){ var p = rel.split('/'); return p.length > 2 ? p[0] + '/' + p[1] + '/' : rel; }"
+  -- A path (string), null (not a project file), or undefined (leksah must say).
+  , "  function local(tok){"
+  , "    var b = tok.substring(tok.lastIndexOf('/')+1), dot = b.lastIndexOf('.');"
+  , "    if (dot <= 0 || !exts.has(b.slice(dot+1))) return null;"
+  , "    if (tok.charAt(0) === '/'){"
+  , "      for (var i=0;i<roots.length;i++){"
+  , "        var r = roots[i];"
+  , "        if (tok.slice(0, r.length+1) !== r + '/') continue;"
+  , "        var rel = tok.slice(r.length+1), k = key2(rel);"
+  , "        if (!outline.get(r).has(k)) return null;"
+  , "        return k === rel ? tok : undefined;"
+  , "      }"
   , "      return null;"
   , "    }"
-  , "    return c.length===1 ? c[0] : null;"
+  -- A two-level relative path the outline has under exactly one root.
+  , "    if (tok.indexOf('/') >= 0 && key2(tok) === tok){"
+  , "      var hits = roots.filter(function(r){ return outline.get(r).has(tok); });"
+  , "      if (hits.length === 1) return hits[0] + '/' + tok;"
+  , "    }"
+  , "    return undefined;"
+  , "  }"
+  -- Synchronous: what is known now.  An unsettled token is noted in 'misses'
+  -- (while a provideLinks pass collects them) and counts as no link for now.
+  , "  var misses = null;"
+  , "  function resolve(tok){"
+  , "    if (!tok) return null;"
+  , "    tok = norm(tok);"
+  , "    var l = local(tok);"
+  , "    if (l !== undefined) return l;"
+  , "    if (cache.has(tok)) return cache.get(tok);"
+  , "    if (misses && misses.indexOf(tok) < 0) misses.push(tok);"
+  , "    return null;"
+  , "  }"
+  -- Ask leksah about tokens (one call for all of a line's), then call done —
+  -- after 3s regardless, so a lost answer can't leave a line without links.
+  , "  function ask(toks, done){"
+  , "    var need = toks.filter(function(t){ return !cache.has(t) && !pending.has(t); });"
+  , "    var id = ++askSeq, finished = false;"
+  , "    function fin(){ if (finished) return; finished = true; waiters.delete(id); done(); }"
+  , "    waiters.set(id, { toks: toks, fin: fin });"
+  , "    if (need.length && window.leksahResolvePaths){"
+  , "      need.forEach(function(t){ pending.set(t, true); });"
+  , "      window.leksahResolvePaths(id, need.join('\\n'));"
+  , "    }"
+  , "    setTimeout(fin, 3000);"
+  , "    check();"
+  , "  }"
+  , "  function check(){"
+  , "    waiters.forEach(function(w){"
+  , "      if (w.toks.every(function(t){ return cache.has(t); })) w.fin();"
+  , "    });"
+  , "  }"
+  -- leksah's answers, one line per token asked (empty: not a project file).
+  , "  function resolved(id, toksText, ansText){"
+  , "    var toks = String(toksText).split('\\n'), ans = String(ansText).split('\\n');"
+  , "    for (var i=0;i<toks.length;i++){ pending.delete(toks[i]); cache.set(toks[i], ans[i] ? ans[i] : null); }"
+  , "    check();"
   , "  }"
   , "  var RE = /(\\/?(?:[\\w.+\\-]+\\/)*[\\w.+\\-]+\\.[A-Za-z][\\w]*)(?::(\\d+))?(?::(\\d+))?/g;"
   -- Claude Code edit headers, e.g. \"Update(src/Foo.hs)\"; a diff follows.
@@ -4107,6 +5129,21 @@ terminalLinksJs = T.unlines
   , "      break;"
   , "    }"
   , "    return null;"
+  , "  }"
+  -- On the phone (its app's user agent says LeksahRemote/), a URL opens in
+  -- the phone's own browser: followed as a link to a new window, which both
+  -- apps hand to the system (iOS: createWebViewWith; Android: the page's
+  -- navigation away from leksah).  Not a loopback address (an agent's dev
+  -- server): that is the Mac's, which only leksah's own browser pane, on
+  -- the Mac, can reach.
+  , "  function openOnPhone(u){"
+  , "    if (!/\\bLeksahRemote\\//.test(navigator.userAgent)) return false;"
+  , "    var h = ''; try { h = new URL(u).hostname; } catch(e){ return false; }"
+  , "    if (/^(localhost|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[::1\\]|::1)$/i.test(h) || /\\.localhost$/i.test(h)) return false;"
+  , "    var a = document.createElement('a');"
+  , "    a.href = u; a.target = '_blank'; a.rel = 'noopener';"
+  , "    document.body.appendChild(a); a.click(); a.remove();"
+  , "    return true;"
   , "  }"
   , "  function attach(term, onOpen, onLookup, onHoverFile){"
   -- Testability seam: the last attached hover callback, so a scripted check
@@ -4149,12 +5186,13 @@ terminalLinksJs = T.unlines
   , "        activate: function(ev){ if (ev.preventDefault) ev.preventDefault(); onLookup(tok, (ev&&ev.clientX)||0, (ev&&ev.clientY)||0); }"
   , "      };"
   , "    }"
-  , "    term.registerLinkProvider({ provideLinks: function(y, cb){"
-  , "      try {"
-  , "        if (!enabled){ cb(undefined); return; }"
+  -- The links of line y.  A path leksah has yet to settle counts as no link
+  -- ('resolve'); provideLinks collects those, asks once, and computes again.
+  , "    function linksOf(y){"
+  , "        if (!enabled) return undefined;"
   , "        var buf = term.buffer && term.buffer.active;"
   , "        var line = buf && buf.getLine(y-1);"
-  , "        if (!line){ cb(undefined); return; }"
+  , "        if (!line) return undefined;"
   , "        var text = line.translateToString(true);"
   , "        var links = [];"
   , "        var consumed = [];"
@@ -4164,8 +5202,7 @@ terminalLinksJs = T.unlines
   , "          ID.lastIndex = 0;"
   , "          var im;"
   , "          while ((im = ID.exec(text))){ links.push(mkLook(im.index+1, im.index+im[0].length, y, im[0])); }"
-  , "          cb(links.length ? links : undefined);"
-  , "          return;"
+  , "          return links.length ? links : undefined;"
   , "        }"
   -- Update(file): the diff starts a couple of lines below.  Take the line
   -- number at the start of the line-after-next and jump to it + 3 (the likely
@@ -4185,7 +5222,7 @@ terminalLinksJs = T.unlines
   , "              var ci = dm.index;"
   , "              links.push(mkLink(cs+ci+1, cs+ci+dm[0].length, y, dm[0], gov, srcLn, ci+1, srcLn, ci));"
   , "            }"
-  , "            if (links.length){ cb(links); return; }"
+  , "            if (links.length) return links;"
   , "          }"
   , "        }"
   -- URLs first (and marked consumed, so the file-path regex can't re-match
@@ -4202,6 +5239,7 @@ terminalLinksJs = T.unlines
   , "              decorations: { pointerCursor: true, underline: true },"
   , "              activate: function(ev){"
   , "                if (ev && ev.preventDefault) ev.preventDefault();"
+  , "                if (openOnPhone(u)) return;"
   , "                if (window.__leksahOpenUrl)"
   , "                  window.__leksahOpenUrl(u, !!(ev&&ev.altKey), !!(ev&&ev.shiftKey));"
   , "              }"
@@ -4232,11 +5270,68 @@ terminalLinksJs = T.unlines
   , "          var col = m[3] ? parseInt(m[3],10) : 1;"
   , "          links.push(mkLink(m.index+1, m.index+m[0].length, y, m[0], abs, ln, col, m[2] ? parseInt(m[2],10) : 0, m[3] ? col-1 : -1));"
   , "        }"
-  , "        cb(links.length ? links : undefined);"
-  , "      } catch(e){ cb(undefined); }"
+  , "        return links.length ? links : undefined;"
+  , "    }"
+  , "    term.__leksahLinksOf = linksOf;"
+  , "    term.registerLinkProvider({ provideLinks: function(y, cb){"
+  , "      var found;"
+  , "      try { misses = []; found = linksOf(y); } catch(e){ found = undefined; }"
+  , "      var asked = misses; misses = null;"
+  , "      if (!asked.length){ cb(found); return; }"
+  , "      ask(asked, function(){"
+  , "        var again;"
+  , "        try { again = linksOf(y); } catch(e){ again = undefined; }"
+  , "        cb(again);"
+  , "      });"
   , "    }});"
   , "  }"
-  , "  return { setProjectFiles: setProjectFiles, attach: attach, setEnabled: setEnabled, resolveHover: resolveHover };"
+  -- A tap on a touch screen (LeksahKeyBar's touchend), at client (cx, cy):
+  -- if it lands on a link, follow it and say so (true), and the tap neither
+  -- raises the keyboard nor reaches xterm.  A path on the tapped spot that
+  -- leksah has yet to settle counts too: it is asked about, and followed if
+  -- it turns out to be a file.  xterm's own link handling needs a hover
+  -- first, which a tap does not give.
+  , "  function tap(term, cx, cy){"
+  , "    var links = term && term.__leksahLinksOf;"
+  , "    var scr = term && term.element && term.element.querySelector('.xterm-screen');"
+  , "    var buf = term && term.buffer && term.buffer.active;"
+  , "    if (!links || !scr || !buf || !enabled) return false;"
+  , "    var r = scr.getBoundingClientRect();"
+  , "    if (!r.width || !r.height || cx < r.left || cy < r.top || cx >= r.right || cy >= r.bottom) return false;"
+  , "    var x = Math.floor((cx - r.left) / (r.width / term.cols)) + 1;"
+  , "    var y = Math.floor((cy - r.top) / (r.height / term.rows)) + buf.viewportY + 1;"
+  , "    var ev = { clientX: cx, clientY: cy, preventDefault: function(){} };"
+  , "    function hit(ls){"
+  , "      if (!ls) return null;"
+  , "      for (var i = 0; i < ls.length; i++){"
+  , "        var g = ls[i].range;"
+  , "        if (g.start.y === y && x >= g.start.x && x <= g.end.x) return ls[i];"
+  , "      }"
+  , "      return null;"
+  , "    }"
+  , "    var found;"
+  , "    misses = [];"
+  , "    try { found = hit(links(y)); } catch(e){ found = null; }"
+  , "    var asked = misses; misses = null;"
+  , "    if (found){ found.activate(ev); return true; }"
+  , "    if (!asked.length) return false;"
+  , "    var line = buf.getLine(y-1), text = line ? line.translateToString(true) : '';"
+  , "    var at = x - 1, waiting = GUT.test(text), m;"
+  , "    function over(re, g){"
+  , "      re.lastIndex = 0;"
+  , "      while (!waiting && (m = re.exec(text)))"
+  , "        if (at >= m.index && at < m.index + m[0].length && asked.indexOf(norm(m[g].trim())) >= 0) waiting = true;"
+  , "    }"
+  , "    over(UM, 1); over(RE, 1);"
+  , "    if (!waiting) return false;"
+  , "    ask(asked, function(){"
+  , "      var again;"
+  , "      try { again = hit(links(y)); } catch(e){ again = null; }"
+  , "      if (again) again.activate(ev);"
+  , "    });"
+  , "    return true;"
+  , "  }"
+  , "  return { setProjectFiles: setProjectFiles, resolved: resolved, attach: attach, setEnabled: setEnabled, resolveHover: resolveHover, tap: tap };"
   , "})();"
   ]
 
@@ -4259,8 +5354,9 @@ terminalOscLinksJs = T.unlines
   , "        + 'background:var(--leksah-surface);color:var(--leksah-fg-muted);border:1px solid var(--leksah-border-control);'"
   , "        + 'border-radius:3px;padding:2px 6px;font-size:12px;max-width:60ch;'"
   , "        + 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none';"
-  , "      document.body.appendChild(tip);"
   , "    }"
+  -- The page's build replaces the body's children: put the tip back.
+  , "    if (!tip.isConnected && document.body) document.body.appendChild(tip);"
   , "    return tip;"
   , "  }"
   , "  function makeHandler(onOpen, onOpenFile){"
@@ -6528,6 +7624,27 @@ main showMenubar macTitlebar wid ctx = mdo
   -- which is the macOS "main window" convention and what we want: the mark
   -- comes back on the window you left it in.
   windowKeyD <- holdUniqDyn ((== Just wid) . _activeWindow <$> ide)
+  -- A page with no native window behind it (a phone, a browser tab) never
+  -- hears from MacMenu/GtkApp that it became key, so it claims key itself when
+  -- the user touches or focuses it.  Without this, requests routed to the key
+  -- window (an agent card's "bring here", the keymap bridge) would be served by
+  -- the Mac's window even though the tap came from the phone.  Native windows
+  -- get the same claim; it agrees with what the native side sets.
+  (pageTouchedE, firePageTouched) <- newTriggerEvent
+  liftJSM $ do
+    w <- jsg ("window" :: Text)
+    -- Asynchronous: it fires on every press, and nothing waits for it (a
+    -- synchronous callback is a blocking round trip on a phone).
+    void $ w ^. jss ("leksahPageTouched" :: Text)
+      (asyncFunction $ \_ _ _ -> liftIO (firePageTouched ()))
+    void $ eval ("if (!window.__leksahTouchHook) { window.__leksahTouchHook = true;"
+      <> " var t = function(){ window.leksahPageTouched && window.leksahPageTouched(); };"
+      <> " window.addEventListener('pointerdown', t, true);"
+      -- Not on a remote page (https): a phone app's web view is focused
+      -- as it loads or comes back to the foreground, which is not the
+      -- user choosing it over the Mac.  A tap is.
+      <> " if (location.protocol !== 'https:') window.addEventListener('focus', t); }" :: Text)
+  let claimKeyE = gate (not <$> current windowKeyD) pageTouchedE
   let menuClass = if showMenubar then "" else " no-menubar"
       titlebarClass = if macTitlebar then " mac-titlebar" else ""
       tallClass TallShow     = ""
@@ -7445,7 +8562,8 @@ main showMenubar macTitlebar wid ctx = mdo
               , (w, ww) <- M.toList wws, k `elem` _wwWide0 ww ]
         -- A "bring here" request ('requestBringTerm': an agent-card click)
         -- is the exception: the key window — the one clicked in — serves it,
-        -- so the tab moves over to it.
+        -- so the tab moves over to it.  (A phone is a window like any other:
+        -- tap an agent there and its terminal moves to the phone.)
         termRequestE = attachWithMaybe
           (\(wws, lws, iAmKey) (bring, key) -> case tabOwner wws lws key of
               _ | bring  -> if iAmKey       then Just key else Nothing
@@ -7948,8 +9066,11 @@ main showMenubar macTitlebar wid ctx = mdo
     -- flipper spans all windows; terminals are excluded (already global via the
     -- pane tree).  Selecting one raises its owning window (the ownership split
     -- below), rather than stealing it into this window.
+    -- (Not their Welcome panes: a Welcome only fills an empty window, and a
+    -- phone's is for the phone.)
+    let notWelcome k = case k of WelcomeKey _ -> False; _ -> True
     otherTabsD <- holdUniqDyn
-      ((\wins -> [ k | (w, ww) <- M.toList wins, w /= wid, k <- _wwWide0 ww ]) <$> webWindowsD)
+      ((\wins -> [ k | (w, ww) <- M.toList wins, w /= wid, k <- _wwWide0 ww, notWelcome k ]) <$> webWindowsD)
     hiddenWinsD   <- holdUniqDyn ((^. hiddenWindows) <$> ide)
     flipLiveD <- holdUniqDyn (buildFlipItems <$> leksahWindowsD' <*> flipMruD <*> recentTabs <*> otherTabsD <*> allTreeD <*> hiddenWinsD)
     -- The list the flipper shows.  It updates freely while hidden (labels, tabs),
@@ -8055,12 +9176,19 @@ main showMenubar macTitlebar wid ctx = mdo
         -- A small square before each entry, coloured by the OS window that owns
         -- the pane — a visual cue of where selecting it will take you.  Only when
         -- there is more than one window (a single window needs no disambiguation).
+        -- A phone's window is drawn as a little phone (taller than wide);
+        -- while the phone is away it is an outline only.
         flipIconAttr :: Int -> (Map Text LeksahWindow, Map Text (Text, [TmuxWindow]), Map WindowId WebWindow) -> FlipItem -> Map Text Text
         flipIconAttr cnt (lws, tree, wins) fi
           | cnt <= 1 = "style" =: "display:none"
           | otherwise = case flipOwnerWindow lws tree wins fi of
-              Just w  -> "class" =: "flip-win-icon"
+              Just w  -> case flipWindowKind wins w of
+                0 -> "class" =: "flip-win-icon"
                       <> "style" =: ("background-color:" <> windowColorCss w)
+                1 -> "class" =: "flip-win-icon phone"
+                      <> "style" =: ("background-color:" <> windowColorCss w)
+                _ -> "class" =: "flip-win-icon phone offline"
+                      <> "style" =: ("border-color:" <> windowColorCss w)
               Nothing -> "class" =: "flip-win-icon shared"
         -- The type icon (file icon for editors, tmux-window icon for terminals /
         -- their panes) between the owner-window square and the label.  A terminal
@@ -8149,7 +9277,17 @@ main showMenubar macTitlebar wid ctx = mdo
     -- Clicking the title (the active pane's details) opens the flipper on the
     -- current entry, in any window; pick with a click, dismiss with a click
     -- outside it.
-    let titleFlipE = fmapMaybe (^? _ToolbarTitleClick) toolbarE
+    -- A phone's Welcome pane: "Switch pane…" opens the flipper as the title
+    -- does; a pane button selects that pane here, as the flipper would.
+    -- (A trigger of their own, fired by the Welcome tab: read back out of
+    -- 'tabE' they would feed 'selectTabE', which builds the tabs that make
+    -- 'tabE' — a causality loop, and the window never built.)
+    (welcomeReqE, fireWelcomeReq) <- newTriggerEvent
+    let welcomePaneE = attachWith
+          (\rt k -> M.singleton (maybe "tall" fst (find ((== k) . snd) rt)) k)
+          (current recentTabs) (fmapMaybe (^? _WelcomeShowPane) welcomeReqE)
+    let titleFlipE = leftmost [ fmapMaybe (^? _ToolbarTitleClick) toolbarE
+                              , () <$ fmapMaybe (^? _WelcomeSwitch) welcomeReqE ]
     -- …dropping down from where the title was clicked ('flipAtTitleJs'),
     -- placed before it shows.
     performEvent_ $ ffor (gate (not <$> current narrowD) titleFlipE) $ \_ ->
@@ -8270,7 +9408,8 @@ main showMenubar macTitlebar wid ctx = mdo
       (\items lws wins names tree ->
          [ ( flipItemLabel lws names tree fi
            , maybe (-1) (\(WindowId n) -> n) (flipOwnerWindow lws tree wins fi)
-           , fromMaybe "" (flipIconSrc lws tree fi) )
+           , fromMaybe "" (flipIconSrc lws tree fi)
+           , maybe 0 (flipWindowKind wins) (flipOwnerWindow lws tree wins fi) )
          | (_, fi) <- items ])
       <$> flipItemsD <*> leksahWindowsD' <*> webWindowsD <*> terminalNamesD <*> allTreeD
     flipMirrorStateD <- holdUniqDyn $
@@ -8392,7 +9531,11 @@ main showMenubar macTitlebar wid ctx = mdo
         crossFlipE0 = fmapMaybe (either Just (const Nothing)) classifiedFlipE
         -- Tag each cross-window select with whether it was a click on the
         -- item (which fires in the same frame as the commit).
-        crossFlipE = fmapMaybe (\(c, mx) -> (\x -> (c, x)) <$> mx) $
+        -- An item of a phone that has gone away is always brought here, as
+        -- if clicked: there is no window of its to raise.
+        crossFlipE = attachWith (\wins (c, x@(w, _)) -> (c || flipWindowKind wins w == 2, x))
+                       (current webWindowsD) $
+          fmapMaybe (\(c, mx) -> (\x -> (c, x)) <$> mx) $
           mergeWith (\(c1, x1) (c2, x2) -> (c1 || c2, x1 <|> x2))
             [ (True, Nothing) <$ flipClickE, (\x -> (False, Just x)) <$> crossFlipE0 ]
         localFlipE = fmapMaybe (either (const Nothing) Just) classifiedFlipE
@@ -8452,6 +9595,13 @@ main showMenubar macTitlebar wid ctx = mdo
             -- The live preview may have walked the item's old window over
             -- this one; the item is HERE now, so come back to the front.
             liftIO $ requestRaiseWindow (let WindowId me = wid in me)
+            -- …and give it the keyboard, once its terminal has mounted here.
+            let movedLw = case fi of
+                  FlipPane s w _ -> fst <$> flipPaneLeaf lws tree s w
+                  FlipTab (LeksahWinKey n') -> Just n'
+                  FlipView n' _ -> Just n'
+                  _ -> Nothing
+            liftIO $ mapM_ (\lw -> let WindowId me = wid in focusTerminalPaneAfterMove lw me) movedLw
           else do
             wlog wid ("crossFlip commit -> raise window " <> show n)
             liftIO $ requestRaiseWindow n
@@ -9335,21 +10485,58 @@ main showMenubar macTitlebar wid ctx = mdo
     -- Enumerate OFF the frame thread (remote dirs = ssh round trips), and
     -- re-enumerate remote-project files on RemoteRefresh events (save/build/⟳
     -- — they have no watchers or polling).
-    (wsFilesE, fireWsFiles) <- newTriggerEvent
+    -- The listing is shared by every window ('requestWorkspaceFiles'): this
+    -- one is handed each new listing, and asks for one when it is built, when
+    -- the inputs change, and on a remote refresh (which lists afresh).
+    (wsFilesAnyE, fireWsFiles0) <- newTriggerEvent
+    wsSeqRef <- liftIO (newIORef 0)
+    let fireWsFiles wf = do
+          newer <- atomicModifyIORef' wsSeqRef $ \n -> if wfSeq wf > n then (wfSeq wf, True) else (n, False)
+          when newer (fireWsFiles0 wf)
+    liftIO $ onCurrentScopeClose =<< subscribeWorkspaceFiles fireWsFiles
+    let wsFilesE = attachWithMaybe (\k wf -> if wfKey wf == k then Just wf else Nothing)
+                                   (current enumInputsD) wsFilesAnyE
+    -- Stamped as the refresh FIRES, before any window's frame runs: every
+    -- window then asks for a listing begun after that moment, and the first
+    -- one started serves them all.
     (remoteEnumRefreshE, fireRemoteEnumRefresh) <- newTriggerEvent
-    _ <- liftIO $ registerRemoteRefresh fireRemoteEnumRefresh
+    _ <- liftIO $ registerRemoteRefresh (\_ -> getCurrentTime >>= fireRemoteEnumRefresh)
     let hasRemoteB = any isRemotePath . (\(dirs, _, _) -> dirs) <$> current enumInputsD
+        epoch = posixSecondsToUTCTime 0
     performEvent_ $ ffor (leftmost
-            [ updated enumInputsD
-            , tag (current enumInputsD) wsFindPb
-            , tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
-        \(dirs, h, i) -> liftIO . void . forkIO $
-            enumerateWorkspaceFiles h i dirs >>= fireWsFiles
-    workspaceFilesD <- holdDyn [] wsFilesE
-    -- Keep the terminal link provider's project-file index in sync, so terminal
-    -- output only turns real project files into Ctrl-clickable links.
-    performEvent_ $ ffor (updated workspaceFilesD) $ \files ->
-        liftJSM . void $ jsg ("LeksahTermLinks" :: Text) ^. js1 ("setProjectFiles" :: Text) files
+            [ (\k -> (("inputs" :: String, Just epoch), k)) <$> updated enumInputsD
+            , (\k -> (("build", Nothing), k)) <$> tag (current enumInputsD) wsFindPb
+            , attachWith (\k t -> (("remote refresh", Just t), k)) (current enumInputsD)
+                         (gate hasRemoteB remoteEnumRefreshE) ]) $
+        \((why, mbNotBefore), key) -> liftIO . void . forkIO $ do
+            notBefore <- maybe (addUTCTime (negate wsFilesMaxAge) <$> getCurrentTime) return mbNotBefore
+            requestWorkspaceFiles ("[" <> show wid <> "] (" <> why <> ")") notBefore key fireWsFiles
+    workspaceFilesD <- holdUniqDyn =<< holdDyn [] (wfFiles <$> wsFilesE)
+    -- The terminal link provider ('termLinksJs') gets an OUTLINE of the
+    -- project files (each root, two levels down, the extensions in use:
+    -- 'linkOutline'), and asks here about the paths it cannot settle from it
+    -- ('resolveLinkToken', against the full list).  The full list was ~14,000
+    -- paths (a jsaddle command each, until it went as one string), and a
+    -- phone was sent it on every connection; the outline is ~1,300 lines.
+    -- Sent when the file set changes.
+    linkIndexRef <- liftIO (newIORef M.empty)
+    performEvent_ $ ffor wsFilesE $ liftIO . writeIORef linkIndexRef . wfIndex
+    performEvent_ $ ffor (attach (current pkgDirsD) (updated workspaceFilesD)) $ \(roots, files) -> do
+        liftJSM . void $ jsg ("LeksahTermLinks" :: Text) ^. js1 ("setProjectFiles" :: Text)
+          (linkOutline roots files)
+    linkAskPb <- getPostBuild
+    performEvent_ $ ffor linkAskPb $ \_ -> liftJSM $ do
+        w <- jsg ("window" :: Text)
+        void $ w ^. jss ("leksahResolvePaths" :: Text) (asyncFunction $ \_ _ args -> case args of
+            (idV : toksV : _) -> do
+                toksT <- valToText toksV
+                idx <- liftIO (readIORef linkIndexRef)
+                let ans = map (maybe "" T.pack . resolveLinkToken idx . T.unpack) (T.splitOn "\n" toksT)
+                void $ jsg ("LeksahTermLinks" :: Text) ^. js3 ("resolved" :: Text) idV toksT
+                         (T.intercalate "\n" ans)
+            _ -> return ())
+    performEvent_ $ ffor (updated workspaceFilesD) $ \fs -> liftIO $
+        IO.hPutStrLn IO.stderr $ "LEK [" <> show wid <> "] project file outline sent: " <> show (length fs) <> " files"
     -- Drive the provider on/off from the "Clickable file paths…" preference: when
     -- off it claims no links, leaving OSC 8 hyperlinks in the output unobstructed.
     termLinksEnabledD <- holdUniqDyn (tcFileLinks . cfgTerminal <$> prefsD)
@@ -10575,6 +11762,17 @@ main showMenubar macTitlebar wid ctx = mdo
     addServerCloseE <- switchHold never =<< dyn (ffor addServerOpenD $ \case
         False -> return never
         True  -> addServerDialog)
+    -- Workspace ▸ Pair a Phone…: the phone app's pairing QR code, behind a
+    -- warning ("IDE.Web.Widget.PairPhone").  Same bridge pattern.
+    (pairPhoneReqE, firePairPhoneReq) <- newTriggerEvent
+    -- (holdUniqDyn: a second request while it is open must not rebuild it —
+    -- the old code would be torn down without being revoked, and stay
+    -- valid for its two minutes with no QR on screen.)
+    pairPhoneOpenD <- holdUniqDyn =<< holdDyn False (leftmost
+        [ True <$ pairPhoneReqE, False <$ pairPhoneCloseE ])
+    pairPhoneCloseE <- switchHold never =<< dyn (ffor pairPhoneOpenD $ \case
+        False -> return never
+        True  -> pairPhoneDialog)
     -- Project ▸ Remote Settings…: the context-menu item drops the project's
     -- 'ProjectKey' on the RemoteSettingsRequest bridge (drained here); a token
     -- opens the per-project prefix editor for that project, and the dialog
@@ -10676,7 +11874,7 @@ main showMenubar macTitlebar wid ctx = mdo
           -- C-b w (tmux prefix interceptor): show + focus the Terminals pane,
           -- exactly like the ⌥⌘N side-pane navigation it rides through here.
           , ("tall" =: TerminalsKey) <$ activateTerminalsE ]
-        selectTabE = leftmost [flipTabE, restoreVisibleE, ("wide1" =: GrepKey) <$ grepReqE
+        selectTabE = leftmost [flipTabE, welcomePaneE, restoreVisibleE, ("wide1" =: GrepKey) <$ grepReqE
                               , ("wide1" =: GrepKey) <$ lspRefsE
                               -- ⌘-drag cancel with a plain-tab source: a real
                               -- select of that tab (flips any peek back).
@@ -10770,7 +11968,12 @@ main showMenubar macTitlebar wid ctx = mdo
     let metaOnE    = leftmost [ updated metaOnD, tag (current metaOnD) metaPb ]
         metaOpenE  = (MetadataKey =: ("tall", Just ())) <$ ffilter id  metaOnE
         metaCloseE = [MetadataKey]                      <$ ffilter not metaOnE
+    -- A phone's window builds its side and bottom-bar panes only when they
+    -- are first shown (see 'tabsWidget').
+    remoteWin <- sample . current $
+      (\ui -> maybe False _wwRemote (M.lookup wid (ui ^. webWindows))) <$> cUi ctx
     (recentTabs, tabE, visibleTabsD, activePaneD, tabCloseBtnE) <- tabsWidget
+      remoteWin
       initialTabs
       initialVisibleTabs
       wide0OrderD
@@ -10852,8 +12055,15 @@ main showMenubar macTitlebar wid ctx = mdo
           TeamKey        -> toDM TeamTab <$> teamWidget
           ManagerKey     -> toDM ManagerTab <$> managerWidget
           ShortcutsKey   -> toDM ShortcutsTab <$> withTabFont k (shortcutsWidget ctx)
-          WelcomeKey _   -> toDM WelcomeTab <$>
-              withTabFont k (welcomeWidget ctx selectedE recentFilesD)
+          -- ('withTabFont' is fixed at @Event t ()@ by its other uses, so the
+          -- Welcome's requests come out through a trigger.)
+          WelcomeKey _   -> do
+              (welcomeE, fireWelcome) <- newTriggerEvent
+              _ <- withTabFont k $ do
+                reqE <- welcomeWidget ctx selectedE recentFilesD
+                performEvent_ ((\r -> liftIO (fireWelcome r >> fireWelcomeReq r)) <$> reqE)
+                return never
+              return (toDM WelcomeTab welcomeE)
           BrowserKey n   -> toDM BrowserTab <$>
               withTabFont k (browserWidget n selectedE (constDyn True))
           GitLogKey d b  -> toDM GitLogTab <$> do
@@ -10942,6 +12152,7 @@ main showMenubar macTitlebar wid ctx = mdo
       , wbPickedPath = firePickedPath
       , wbNewWorktree = fireNewWtReq
       , wbAddServer = fireAddServerReq ()
+      , wbPairPhone = firePairPhoneReq ()
       , wbRemoteSettings = fireRemoteSettingsReq
       }
     -- Toolbar/menu Find toggles the bar; Cmd+F (keymap) always shows + focuses it.
@@ -11014,13 +12225,17 @@ main showMenubar macTitlebar wid ctx = mdo
                     focusLog ("[" <> show wid <> "] JS leksahListActivate " <> T.unpack pane)
                     liftIO (fireListActivate pane)
                 _ -> return ())
-        _ <- w ^. jss ("leksahFocusTab" :: Text) (fun $ \_ _ args -> case args of
+        -- These two are asynchronous: JS gets nothing back from them and
+        -- doesn't need them done before it goes on, and they fire on
+        -- ordinary use (a focus change, terminal output), where a
+        -- synchronous callback is a blocking round trip on a phone.
+        _ <- w ^. jss ("leksahFocusTab" :: Text) (asyncFunction $ \_ _ args -> case args of
                 (kV:_) -> do
                     k <- valToText kV
                     focusLog ("[" <> show wid <> "] JS leksahFocusTab (focusin) " <> T.unpack k)
                     liftIO (fireFocusTab k)
                 _ -> return ())
-        _ <- w ^. jss ("leksahTermActivity" :: Text) (fun $ \_ _ _ -> liftIO (fireTermActivity ()))
+        _ <- w ^. jss ("leksahTermActivity" :: Text) (asyncFunction $ \_ _ _ -> liftIO (fireTermActivity ()))
         -- ⌘-drag pane move (leafDragJs): peek a hovered wide0 tab / the one
         -- drop-or-cancel payload.  Per-window globals — the gesture happens
         -- entirely inside one OS window.
@@ -11174,6 +12389,7 @@ main showMenubar macTitlebar wid ctx = mdo
         activatedPaneE = fmapMaybe sideBottomOf $ leftmost
             [ fmapMaybe id (updated activePaneD)
             , fmapMaybe (listToMaybe . M.elems) flipTabE
+            , fmapMaybe (listToMaybe . M.elems) welcomePaneE
             -- ⌥⌘N / ⌃⌘N navigation focuses the pane it shows, like the flipper.
             , fmapMaybe (listToMaybe . M.elems) numSelTabE ]
     performEvent_ $ ffor activatedPaneE $ \(_, sel) -> do
@@ -11240,7 +12456,7 @@ main showMenubar macTitlebar wid ctx = mdo
           WebSession 6
             [ WebWindowSession (filter notPrefs (_wwWide0 ww)) (_wwActive ww)
                                (_wwTall ww) (_wwWide1 ww) (Just (_wwZoom ww))
-            | (_, ww) <- M.toList wins ]
+            | ww <- sessionWindows wins ]
             (M.toList (M.filterWithKey (\a k -> a /= "wide0" && notPrefs k) vis))
             (Just recF)
             -- v6: SESSIONLESS leksah windows (pure native views) persist
@@ -11501,6 +12717,7 @@ main showMenubar macTitlebar wid ctx = mdo
       <> ((^.. traverse . _ProjectCommand . commandAction . _Just) <$> workspaceE)
       <> ((^.. traverse . _ProjectPackageEvents . traverse . _PackageCommand . commandAction . _Just) <$> workspaceE)
       <> ([triggerBackgroundBuild] <$ editorE)
+      <> ([claimKeyWindow wid] <$ claimKeyE)
       -- Native view-leaf editors aren't in the tab fan above; their changes
       -- trigger the background build the same way.
       <> ([triggerBackgroundBuild] <$ layoutEditorChangedE)

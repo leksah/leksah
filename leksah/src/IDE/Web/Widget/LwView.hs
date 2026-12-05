@@ -51,7 +51,8 @@ import IDE.Web.WindowBridge (setFocusedLeaf)
 import IDE.Web.SplitLayout
        (leafRects, LeafRect(..), treeDividers, NativeDivider(..), resizeNode,
         subtreeRects, treeLeafIds)
-import IDE.Web.TerminalInput (registerTerminalFocus)
+import IDE.Web.TerminalInput (registerTerminalFocus, windowFocusKey)
+import qualified IDE.Web.Model as Model (WindowId(..))
 import IDE.Web.Frame (MonadWidget, performEvent_)
 import IDE.Web.Dom (holdsFocus, activeTagName)
 import GHCJS.DOM.Element (getBoundingClientRect)
@@ -84,8 +85,11 @@ sessionlessLwWidget ctx lwId selectedE leafViewW = do
     -- re-registers the same key when the window later binds a session.
     (focusReqE, fireFocusReq) <- newTriggerEvent
     pbS <- getPostBuild
-    performEvent_ $ ffor pbS $ \_ ->
-        liftIO . void $ registerTerminalFocus lwId (fireFocusReq ())
+    performEvent_ $ ffor pbS $ \_ -> liftIO $ do
+        void $ registerTerminalFocus lwId (fireFocusReq ())
+        -- …and under this OS window's key ('focusTerminalPaneAfterMove').
+        let Model.WindowId osWinN = cWindowId ctx
+        void $ registerTerminalFocus (windowFocusKey lwId osWinN) (fireFocusReq ())
     -- Split-tree geometry for the ⌘-drag pane-move preview (see the
     -- session-backed sibling in TerminalCC).
     geomD <- holdUniqDyn $ fmap lwGeom <$> lwD

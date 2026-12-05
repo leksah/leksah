@@ -96,6 +96,7 @@ menuModel =
       , MCmd "workspace.openWorkspace"
       , MCmd "workspace.addProject"
       , MCmd "workspace.addServer"
+      , MCmd "workspace.pairPhone"
       , MCmd "workspace.saveFile"
       , MCmd "workspace.closeFile"
       , MSepE

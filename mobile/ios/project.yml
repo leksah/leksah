@@ -1,0 +1,59 @@
+# xcodegen spec for the Leksah iOS remote client (see README.md).
+# `./build.sh` generates Leksah.xcodeproj from this; the project is not
+# committed.  The signing team comes from LEKSAH_IOS_TEAM (build.sh).
+name: Leksah
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Leksah:
+    type: application
+    platform: iOS
+    sources:
+      - path: Leksah
+    info:
+      path: Leksah/Info.plist
+      properties:
+        CFBundleDisplayName: Leksah
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        ITSAppUsesNonExemptEncryption: false
+        # The pairing QR code's scheme (ServerStore.pairLink), so the Camera
+        # app offers "Open in Leksah" and never opens it in Safari.
+        CFBundleURLTypes:
+          - CFBundleURLName: org.leksah.remote.pair
+            CFBundleURLSchemes:
+              - org.leksah.remote
+        NSCameraUsageDescription: >-
+          Leksah scans the pairing QR code leksah shows (Workspace ▸ Pair a Phone…), to connect to your Mac.
+        NSLocalNetworkUsageDescription: >-
+          Leksah connects to the leksah IDE running on your Mac.
+        # Empty unless build.sh is given LEKSAH_PAIRING_URL.
+        LeksahPairingURL: $(LEKSAH_PAIRING_URL)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LEKSAH_IOS_BUNDLE_ID)
+        PRODUCT_NAME: Leksah
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: NO

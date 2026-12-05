@@ -74,6 +74,7 @@ import IDE.Web.SplitOpenRequest (SplitTarget, nextSplitOpenRequest)
 import IDE.Web.AddProjectRequest (nextAddProjectRequest)
 import IDE.Web.PickPathRequest (nextPickedPath)
 import IDE.Web.AddServerRequest (nextAddServerRequest)
+import IDE.Web.PairPhoneRequest (nextPairPhoneRequest)
 import IDE.Web.RemoteSettingsRequest (nextRemoteSettings)
 import IDE.Ws.Types (ProjectKey)
 
@@ -131,6 +132,7 @@ data WindowBridge = WindowBridge
   , wbNewWorktree :: FilePath -> IO ()
                                       -- ^ New Claude Session in Worktree… modal
   , wbAddServer  :: IO ()             -- ^ Add Server… modal
+  , wbPairPhone  :: IO ()             -- ^ Pair a Phone… modal
   , wbRemoteSettings :: ProjectKey -> IO ()
                                       -- ^ per-project remote settings modal
   }
@@ -257,6 +259,8 @@ startWindowBridgeDrains app = do
     nextNewWorktreeRequest >>= \d -> route app (`wbNewWorktree` d)
   drain "bridge-drain-addserver" $
     nextAddServerRequest >> route app wbAddServer
+  drain "bridge-drain-pairphone" $
+    nextPairPhoneRequest >> route app wbPairPhone
   drain "bridge-drain-remotesettings" $
     nextRemoteSettings >>= \pk -> route app (`wbRemoteSettings` pk)
 

@@ -33,6 +33,8 @@ module IDE.Web.TerminalInput
   , registerTerminalFocus
   , unregisterTerminalFocus
   , focusTerminalPane
+  , focusTerminalPaneAfterMove
+  , windowFocusKey
   , selectSplitActiveTerminal
   , setActiveTerminal
   , isActiveTerminal
@@ -49,7 +51,7 @@ module IDE.Web.TerminalInput
   , dispatchTmuxPrefix
   ) where
 
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Exception (SomeException, catch)
 import Control.Monad (forM_, void, unless, when)
 import Data.ByteString (ByteString)
@@ -312,6 +314,27 @@ focusTerminalPane n =
   lookupKeyed focusRegistry n >>= \case
     Just act -> act `catch` \(_ :: SomeException) -> return ()
     Nothing  -> atomicModifyIORef' pendingFocusKeys $ \m -> (M.insert n () m, ())
+
+-- | The focus key of leksah window @lw@'s terminal widget in OS window @w@
+-- (registered by the widget alongside the plain @lw@ key).  The plain key
+-- reaches whichever OS window's widget registered last, which after a move
+-- may be a widget in another window that no longer shows the terminal.
+windowFocusKey :: Text -> Int -> Text
+windowFocusKey lw w = lw <> "@w" <> T.pack (show w)
+
+-- | 'focusTerminalPane' for leksah window @lw@'s terminal, which a
+-- cross-window flipper click has just moved INTO OS window @w@.  Asked of
+-- that window's widget ('windowFocusKey'): a new widget takes the request
+-- when it registers; one the window already had (kept from before) gets it
+-- after a moment, once the tab is showing.
+focusTerminalPaneAfterMove :: Text -> Int -> IO ()
+focusTerminalPaneAfterMove lw w = do
+  let n = windowFocusKey lw w
+  atomicModifyIORef' pendingFocusKeys $ \m -> (M.insert n () m, ())
+  void . forkIO $ do
+    threadDelay 400000
+    still <- atomicModifyIORef' pendingFocusKeys $ \m -> (M.delete n m, M.member n m)
+    when still $ lookupKeyed focusRegistry n >>= mapM_ (\act -> act `catch` \(_ :: SomeException) -> return ())
 
 -- | Select the active terminal's Nth split (1-based, layout order) through
 -- its registered selector.  'False' = the active terminal has none (classic
