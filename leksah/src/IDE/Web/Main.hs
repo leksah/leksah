@@ -73,8 +73,9 @@ import qualified Data.Map as M
 import Data.Map (Map)
 import qualified Data.Set as S
        (filter, Set, fromList, delete, null, singleton, empty, insert, member, toList, toAscList, union)
-import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
-import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
+import System.Timeout (timeout)
 import Data.Text (Text)
 import qualified Data.Text as T (pack, unpack, unlines, isPrefixOf, null, intercalate, breakOn, breakOnEnd, drop, dropEnd, length, take, stripPrefix, takeWhile, all, splitOn, replace, concatMap, singleton, dropWhile)
 import Data.Text.Encoding (encodeUtf8, decodeUtf8)
@@ -2496,54 +2497,102 @@ capped fs
 -- character (~40 MB here), and each window — a phone, every time it
 -- connected — used to list the workspace and keep a copy of its own.
 data WsFiles = WsFiles
-  { wfFiles :: [FilePath]               -- ^ as 'enumerateWorkspaceFiles' lists them
-  , wfIndex :: Map FilePath [FilePath]  -- ^ the same by file name, for 'resolveLinkToken'
+  { wfKey     :: WsFilesKey               -- ^ what it was listed for
+  , wfSeq     :: Int                      -- ^ newer listings have higher numbers
+  , wfStarted :: UTCTime                  -- ^ when the listing began
+  , wfFiles   :: [FilePath]               -- ^ as 'enumerateWorkspaceFiles' lists them
+  , wfIndex   :: Map FilePath [FilePath]  -- ^ the same by file name, for 'resolveLinkToken'
   }
 
 -- | What a listing depends on: the package dirs, show hidden, show ignored.
 type WsFilesKey = ([FilePath], Bool, Bool)
 
--- | The latest listing, with its key and when it was started.  An MVar, so a
--- window that asks while another's listing is under way waits for that one.
+-- | The latest listing, the listings under way (by key, when each began),
+-- and the last sequence number given.
+data WsCache = WsCache
+  { wcLatest  :: Maybe WsFiles
+  , wcRunning :: Map WsFilesKey UTCTime
+  , wcSeq     :: Int
+  }
+
 {-# NOINLINE wsFilesCache #-}
-wsFilesCache :: MVar (Maybe (WsFilesKey, UTCTime, WsFiles))
-wsFilesCache = unsafePerformIO (newMVar Nothing)
+wsFilesCache :: IORef WsCache
+wsFilesCache = unsafePerformIO (newIORef (WsCache Nothing M.empty 0))
 
 -- | The windows to hand a new listing to ('subscribeWorkspaceFiles').
 {-# NOINLINE wsFilesSubs #-}
 wsFilesSubs :: IORef (Int, Map Int (WsFiles -> IO ()))
 wsFilesSubs = unsafePerformIO (newIORef (0, M.empty))
 
--- | Be handed every new listing; returns the unsubscribe.
+-- | Be handed every new listing; returns the unsubscribe.  A window takes
+-- only listings for its own key and newer than the one it has ('wfSeq'):
+-- deliveries from different threads can arrive out of order.
 subscribeWorkspaceFiles :: (WsFiles -> IO ()) -> IO (IO ())
 subscribeWorkspaceFiles h = do
   k <- atomicModifyIORef' wsFilesSubs $ \(n, m) -> ((n + 1, M.insert n h m), n)
   return . atomicModifyIORef' wsFilesSubs $ \(n, m) -> ((n, M.delete k m), ())
 
--- | The project files for @key@, handed to @deliver@.  The cached listing
--- serves when its key matches — unless @fresh@ (a remote refresh) asks for
--- one started after this request, which then goes to EVERY subscribed
--- window: they all move to the new copy together, and the old one is freed.
--- Several windows refreshing at once list the files once.
-requestWorkspaceFiles :: String -> Bool -> WsFilesKey -> (WsFiles -> IO ()) -> IO ()
-requestWorkspaceFiles who fresh key@(dirs, h, i) deliver = do
-  asked <- getCurrentTime
-  r <- modifyMVar wsFilesCache $ \c -> case c of
-    Just (k, started, wf) | k == key, not fresh || started >= asked -> return (c, Left wf)
-    _ -> do
-      started <- getCurrentTime
-      fs <- enumerateWorkspaceFiles h i dirs
-      let wf = WsFiles fs (M.fromListWith (flip (++)) [ (takeFileName f, [f]) | f <- fs ])
-      -- Built here, off the frame thread, not by whichever window looks first.
-      _ <- evaluate (M.size (wfIndex wf))
-      return (Just (key, started, wf), Right wf)
-  case r of
-    Left wf -> do
+-- | How long a listing may take before it is given up on: a remote one is
+-- ssh round trips, and a host gone to sleep must not leave every window
+-- without project files.
+wsListTimeout :: Int
+wsListTimeout = 120 * 1000000
+
+-- | A listing for @key@ begun no earlier than @notBefore@, handed to
+-- @deliver@.  The latest serves if it is fresh enough; else one under way
+-- for the key that is, whose result every window is handed when it is done;
+-- else a new one is started.  The listing itself runs outside any lock, and
+-- goes to every subscribed window.  One that finds the same files as the
+-- latest hands round the latest's list and index (with the new time), so no
+-- window ends up holding an old copy beside a new one.
+requestWorkspaceFiles :: String -> UTCTime -> WsFilesKey -> (WsFiles -> IO ()) -> IO ()
+requestWorkspaceFiles who notBefore key@(dirs, h, i) deliver = do
+  now <- getCurrentTime
+  act <- atomicModifyIORef' wsFilesCache $ \c -> case (wcLatest c, M.lookup key (wcRunning c)) of
+    (Just wf, _) | wfKey wf == key, wfStarted wf >= notBefore -> (c, Left (Just wf))
+    (_, Just started) | started >= notBefore -> (c, Left Nothing)
+    _ -> (c { wcRunning = M.insert key now (wcRunning c) }, Right ())
+  case act of
+    Left (Just wf) -> do
       IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files shared: " <> show (length (wfFiles wf))
       deliver wf
-    Right wf -> do
-      IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files enumerated: " <> show (length (wfFiles wf))
-      mapM_ ($ wf) . M.elems . snd =<< readIORef wsFilesSubs
+    Left Nothing ->
+      IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files: joining the listing under way"
+    Right () -> do
+      r <- try . timeout wsListTimeout $ do
+        fs <- enumerateWorkspaceFiles h i dirs
+        _ <- evaluate (length fs)
+        return fs
+      case r of
+        Right (Just fs) -> do
+          -- Compared, and the index built, here: off the frame thread.
+          prev <- wcLatest <$> readIORef wsFilesCache
+          let same = case prev of
+                Just p | wfKey p == key, wfFiles p == fs -> Just p
+                _ -> Nothing
+              index = maybe (M.fromListWith (flip (++)) [ (takeFileName f, [f]) | f <- fs ]) wfIndex same
+          _ <- evaluate (M.size index)
+          wf <- atomicModifyIORef' wsFilesCache $ \c ->
+            let wf = WsFiles key (wcSeq c + 1) now (maybe fs wfFiles same) index
+                newer = maybe True ((< now) . wfStarted) (wcLatest c)
+            in ( c { wcLatest = if newer then Just wf else wcLatest c
+                   , wcRunning = M.delete key (wcRunning c)
+                   , wcSeq = wcSeq c + 1 }
+               , wf )
+          IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project files "
+              <> maybe "enumerated" (const "listed, unchanged") same <> ": " <> show (length fs)
+          mapM_ ($ wf) . M.elems . snd =<< readIORef wsFilesSubs
+        failed -> do
+          atomicModifyIORef' wsFilesCache $ \c -> (c { wcRunning = M.delete key (wcRunning c) }, ())
+          IO.hPutStrLn IO.stderr $ "LEK " <> who <> " project file listing failed: " <> case failed of
+            Left (e :: SomeException) -> show e
+            _ -> "timed out after " <> show (wsListTimeout `div` 1000000) <> "s"
+
+-- | How old a listing a newly built window takes: local files have no
+-- watcher, so a window built later than this (a new window, a phone
+-- reconnecting) lists afresh and sees files added since.
+wsFilesMaxAge :: NominalDiffTime
+wsFilesMaxAge = 60
 
 #if !defined(ghcjs_HOST_OS)
 startJSaddle :: Int -> (ByteString -> ByteString -> JSM () -> IO ()) -> JSM () -> IO ()
@@ -10370,17 +10419,29 @@ main showMenubar macTitlebar wid ctx = mdo
     -- The listing is shared by every window ('requestWorkspaceFiles'): this
     -- one is handed each new listing, and asks for one when it is built, when
     -- the inputs change, and on a remote refresh (which lists afresh).
-    (wsFilesE, fireWsFiles) <- newTriggerEvent
+    (wsFilesAnyE, fireWsFiles0) <- newTriggerEvent
+    wsSeqRef <- liftIO (newIORef 0)
+    let fireWsFiles wf = do
+          newer <- atomicModifyIORef' wsSeqRef $ \n -> if wfSeq wf > n then (wfSeq wf, True) else (n, False)
+          when newer (fireWsFiles0 wf)
     liftIO $ onCurrentScopeClose =<< subscribeWorkspaceFiles fireWsFiles
+    let wsFilesE = attachWithMaybe (\k wf -> if wfKey wf == k then Just wf else Nothing)
+                                   (current enumInputsD) wsFilesAnyE
+    -- Stamped as the refresh FIRES, before any window's frame runs: every
+    -- window then asks for a listing begun after that moment, and the first
+    -- one started serves them all.
     (remoteEnumRefreshE, fireRemoteEnumRefresh) <- newTriggerEvent
-    _ <- liftIO $ registerRemoteRefresh fireRemoteEnumRefresh
+    _ <- liftIO $ registerRemoteRefresh (\_ -> getCurrentTime >>= fireRemoteEnumRefresh)
     let hasRemoteB = any isRemotePath . (\(dirs, _, _) -> dirs) <$> current enumInputsD
+        epoch = posixSecondsToUTCTime 0
     performEvent_ $ ffor (leftmost
-            [ (,) ("inputs" :: String, False) <$> updated enumInputsD
-            , (,) ("build", False) <$> tag (current enumInputsD) wsFindPb
-            , (,) ("remote refresh", True) <$> tag (current enumInputsD) (gate hasRemoteB (() <$ remoteEnumRefreshE)) ]) $
-        \((why, fresh), key) -> liftIO . void . forkIO $
-            requestWorkspaceFiles ("[" <> show wid <> "] (" <> why <> ")") fresh key fireWsFiles
+            [ (\k -> (("inputs" :: String, Just epoch), k)) <$> updated enumInputsD
+            , (\k -> (("build", Nothing), k)) <$> tag (current enumInputsD) wsFindPb
+            , attachWith (\k t -> (("remote refresh", Just t), k)) (current enumInputsD)
+                         (gate hasRemoteB remoteEnumRefreshE) ]) $
+        \((why, mbNotBefore), key) -> liftIO . void . forkIO $ do
+            notBefore <- maybe (addUTCTime (negate wsFilesMaxAge) <$> getCurrentTime) return mbNotBefore
+            requestWorkspaceFiles ("[" <> show wid <> "] (" <> why <> ")") notBefore key fireWsFiles
     workspaceFilesD <- holdUniqDyn =<< holdDyn [] (wfFiles <$> wsFilesE)
     -- The terminal link provider ('termLinksJs') gets an OUTLINE of the
     -- project files (each root, two levels down, the extensions in use:

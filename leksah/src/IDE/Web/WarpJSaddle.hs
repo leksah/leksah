@@ -38,7 +38,7 @@ module IDE.Web.WarpJSaddle
 import Control.Concurrent (forkIO, killThread, myThreadId, threadDelay, throwTo)
 import Control.Concurrent.MVar (newEmptyMVar, readMVar, tryPutMVar, tryReadMVar)
 import Control.Concurrent.STM (atomically, newEmptyTMVarIO, putTMVar, takeTMVar, tryTakeTMVar)
-import Control.Exception (AsyncException, SomeException, bracket, catch, fromException, handle, throwIO)
+import Control.Exception (AsyncException, SomeException, bracket, catch, finally, fromException, handle, throwIO)
 import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (decode, encode)
@@ -79,6 +79,11 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
     let opts = opts0 { connectionOnPong = connectionOnPong opts0 >> notePong }
     syncHandlers <- newIORef M.empty
     asyncHandlers <- newIORef M.empty
+    -- The thread reading each connection's results socket (the page's
+    -- second one), to be stopped with the connection: it holds the
+    -- connection's result handler, and so its window, and a socket that just
+    -- vanished would keep it waiting until the OS gave up on it.
+    resultThreads <- newIORef M.empty
     let wsApp :: ServerApp
         wsApp pending_conn = do
             conn <- acceptRequest pending_conn
@@ -122,7 +127,9 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                             let k = T.pack (show ctx)
                             atomicModifyIORef' pageStats (\m -> (M.delete k m, ()))
                             atomicModifyIORef' syncHandlers (\m -> (M.delete k m, ()))
-                            atomicModifyIORef' asyncHandlers (\m -> (M.delete k m, ())))
+                            atomicModifyIORef' asyncHandlers (\m -> (M.delete k m, ()))
+                            rt <- atomicModifyIORef' resultThreads (\m -> (M.delete k m, M.lookup k m))
+                            mapM_ (`throwTo` ConnectionGone) rt)
                         tryReadMVar ctxVar >>= mapM_ connectionClosed
                         void (tryPutMVar closed ())
                     start `catch` \ConnectionGone -> return ()
@@ -133,8 +140,12 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                     M.lookup (T.decodeUtf8 $ LBS.toStrict syncKey) <$> readIORef syncHandlers >>= \case
                       Nothing -> error "jsaddle missing sync message handler"
                       Just processResult -> do
-                        mstats <- M.lookup (T.decodeUtf8 $ LBS.toStrict syncKey) <$> readIORef pageStats
-                        forever $
+                        let k = T.decodeUtf8 $ LBS.toStrict syncKey
+                        me <- myThreadId
+                        atomicModifyIORef' resultThreads (\m -> (M.insert k me m, ()))
+                        mstats <- M.lookup k <$> readIORef pageStats
+                        (`finally` atomicModifyIORef' resultThreads (\m -> (M.update (\t -> if t == me then Nothing else Just t) k m, ())))
+                          . (`catch` \ConnectionGone -> return ()) . forever $
                           receiveDataMessage conn >>= \msg -> case textOf msg of
                               Just t -> do
                                   mapM_ (\st -> countIn (psReplies st) (LBS.length t)) mstats
