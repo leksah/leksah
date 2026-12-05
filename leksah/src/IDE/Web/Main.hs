@@ -4950,6 +4950,21 @@ terminalLinksJs = T.unlines
   , "    }"
   , "    return null;"
   , "  }"
+  -- On the phone (its app's user agent says LeksahRemote/), a URL opens in
+  -- the phone's own browser: followed as a link to a new window, which both
+  -- apps hand to the system (iOS: createWebViewWith; Android: the page's
+  -- navigation away from leksah).  Not a loopback address (an agent's dev
+  -- server): that is the Mac's, which only leksah's own browser pane, on
+  -- the Mac, can reach.
+  , "  function openOnPhone(u){"
+  , "    if (!/\\bLeksahRemote\\//.test(navigator.userAgent)) return false;"
+  , "    var h = ''; try { h = new URL(u).hostname; } catch(e){ return false; }"
+  , "    if (/^(localhost|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[::1\\]|::1)$/i.test(h) || /\\.localhost$/i.test(h)) return false;"
+  , "    var a = document.createElement('a');"
+  , "    a.href = u; a.target = '_blank'; a.rel = 'noopener';"
+  , "    document.body.appendChild(a); a.click(); a.remove();"
+  , "    return true;"
+  , "  }"
   , "  function attach(term, onOpen, onLookup, onHoverFile){"
   -- Testability seam: the last attached hover callback, so a scripted check
   -- (docs/website/try/autotest.js) can drive the file->LSP->resolveHover
@@ -5044,6 +5059,7 @@ terminalLinksJs = T.unlines
   , "              decorations: { pointerCursor: true, underline: true },"
   , "              activate: function(ev){"
   , "                if (ev && ev.preventDefault) ev.preventDefault();"
+  , "                if (openOnPhone(u)) return;"
   , "                if (window.__leksahOpenUrl)"
   , "                  window.__leksahOpenUrl(u, !!(ev&&ev.altKey), !!(ev&&ev.shiftKey));"
   , "              }"
