@@ -4238,6 +4238,8 @@ terminalKeyBarJs = T.unlines
   , "  function update(){"
   , "    if (!touch) return;"
   , "    if (!bar) { if (!document.body) return; build(); }"
+  , "    // The page's own build replaces the body's children; put the bar back."
+  , "    if (!bar.isConnected && document.body) document.body.appendChild(bar);"
   , "    var on = root.classList.contains('leksah-narrow') && !!target();"
   , "    root.classList.toggle('leksah-keybar', on);"
   , "    var vv = window.visualViewport;"
