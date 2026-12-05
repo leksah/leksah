@@ -55,7 +55,7 @@ import Data.Dependent.Sum (DSum(..))
 import Data.Functor.Identity (Identity(..))
 import Data.IORef (newIORef, readIORef)
 import Data.Maybe (catMaybes)
-import qualified Data.Text as T (unpack)
+import qualified Data.Text as T (Text, unpack)
 import Data.Text.Encoding (decodeUtf8)
 
 import System.Exit (ExitCode)
@@ -78,8 +78,9 @@ import Reflex.Dom.Core
 import Reflex.Host.Class (newEventWithTriggerRef)
 import qualified Language.Javascript.JSaddle as JS (eval)
 #if !defined(ghcjs_HOST_OS)
-import Language.Javascript.JSaddle (askJSM)
+import Language.Javascript.JSaddle (askJSM, runJSM, call, valToText, JSException(..))
 import Language.Javascript.JSaddle.Types (JSContextRef(..))
+import System.Timeout (timeout)
 #endif
 
 import IDE.Web.WindowScope
@@ -203,7 +204,24 @@ attachGuarded scope onAbort rootElement jsSing w = do
           <> " stays blank until leksah restarts): " <> displayException e
     Right ((_, events), fc) -> do
       replaceElementContents rootElement df
-      t <- liftIO $ guardedAsyncEvents scope onAbort events fc
+#if !defined(ghcjs_HOST_OS)
+      jsCtx <- askJSM
+      let describe e = case fromException e of
+            -- A JavaScript exception: say what it was (message and stack),
+            -- asked of the page after the frame lock is released, and only
+            -- for a moment, in case the page is what is broken.
+            Just (JSException v) -> do
+              r <- timeout 2000000 . (`runJSM` jsCtx) $ do
+                f <- JS.eval ("(function(e){ try { return (e && e.message !== undefined)"
+                              <> " ? String(e.message) + ' | ' + String(e.stack || '')"
+                              <> " : JSON.stringify(e); } catch (x) { return String(e); } })" :: T.Text)
+                valToText =<< call f f [v]
+              return $ "JSException: " <> maybe "(the page did not say what)" T.unpack r
+            Nothing -> return (displayException e)
+#else
+      let describe = return . displayException
+#endif
+      t <- liftIO $ guardedAsyncEvents scope onAbort describe events fc
 #if !defined(ghcjs_HOST_OS)
       ctx <- contextId <$> askJSM
       liftIO $ registerContextThread ctx t
@@ -256,9 +274,9 @@ rafFallbackJs = concat
 -- Spider timeline is shared by every window, and an asynchronous exception
 -- mid-propagation could leave it inconsistent for the windows that remain.
 guardedAsyncEvents
-  :: WindowScope -> (String -> IO ()) -> EventChannel
+  :: WindowScope -> (String -> IO ()) -> (SomeException -> IO String) -> EventChannel
   -> FireCommand DomTimeline DomHost -> IO ThreadId
-guardedAsyncEvents scope onAbort events (FireCommand fire) = do
+guardedAsyncEvents scope onAbort describe events (FireCommand fire) = do
   onScopeClose scope (writeChan events [])
   forkIO loop
  where
@@ -281,8 +299,9 @@ guardedAsyncEvents scope onAbort events (FireCommand fire) = do
       -- Never swallow a restart/exit request or an async exception: leksah
       -- exits by throwing, and a killed thread must stay killed.
       | isPassThrough e -> throwIO e
-      | otherwise -> reportSafely onAbort
-          ("FRAME ABORTED (exception on the frame thread): " <> displayException e)
+      | otherwise -> do
+          what <- either (\(_ :: SomeException) -> displayException e) id <$> try (describe e)
+          reportSafely onAbort ("FRAME ABORTED (exception on the frame thread): " <> what)
 
 -- | Report without ever throwing: the reporter runs on the very thread it
 -- is reporting for, so a throwing reporter would put us right back where we
