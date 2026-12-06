@@ -1,4 +1,5 @@
 import CryptoKit
+import ObjectiveC
 import SwiftUI
 import UIKit
 import WebKit
@@ -63,6 +64,7 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.allowsBackForwardNavigationGestures = false
         webView.translatesAutoresizingMaskIntoConstraints = false
+        hideFormAccessoryBar(webView)
         view.addSubview(webView)
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
@@ -273,6 +275,8 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
     }
 
     func webView(_ webView: WKWebView, didFinish nav: WKNavigation!) {
+        // (again: a web content process that was restarted has a new view)
+        hideFormAccessoryBar(webView)
         waitForIDE()
     }
 
@@ -358,4 +362,36 @@ final class RemoteViewController: UIViewController, WKNavigationDelegate, WKUIDe
         })
         present(a, animated: true)
     }
+}
+
+// iOS's form bar over the keyboard (↑ ↓ to move between a page's text fields,
+// ✓ to close the keyboard) appears whenever a page's text field has focus —
+// and the terminal's input is one.  Here ↑ ↓ only move typing out of the
+// terminal (to the agents' search box, say), and the key bar's ⌨︎ already
+// closes the keyboard; without it the key bar sits on the keyboard, and the
+// terminal gets its 44pt back.
+//
+// WebKit has no setting for it: the bar is the inputAccessoryView of the web
+// view's content view, so that view is given a subclass of its own class that
+// answers nil (what Capacitor and Ionic do).  Idempotent.
+private let noAccessorySuffix = "_LeksahNoAccessory"
+
+func hideFormAccessoryBar(_ webView: WKWebView) {
+    guard let content = webView.scrollView.subviews.first(where: {
+              String(describing: type(of: $0)).hasPrefix("WKContent") }),
+          let base: AnyClass = object_getClass(content) else { return }
+    let baseName = NSStringFromClass(base)
+    if baseName.hasSuffix(noAccessorySuffix) { return }
+    let name = baseName + noAccessorySuffix
+    var sub: AnyClass? = NSClassFromString(name)
+    if sub == nil {
+        let sel = #selector(getter: UIResponder.inputAccessoryView)
+        guard let made = objc_allocateClassPair(base, name, 0),
+              let method = class_getInstanceMethod(UIResponder.self, sel) else { return }
+        let none: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+        class_addMethod(made, sel, imp_implementationWithBlock(none), method_getTypeEncoding(method))
+        objc_registerClassPair(made)
+        sub = made
+    }
+    if let sub { object_setClass(content, sub) }
 }
