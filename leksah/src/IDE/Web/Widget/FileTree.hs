@@ -389,7 +389,10 @@ agentIcon = elAttr "img" ("class" =: "tree-icon" <> "src" =: "/pics/tree-claude.
 -- apart without colour vision.
 statusBadge
   :: MonadWidget t m => Dynamic t (Maybe (Text, Text, Text)) -> m ()
-statusBadge badgeD = elDynAttr "span"
+statusBadge badgeD0 = do
+  -- (fed by a poll: an unchanged badge is not set again, in every window)
+  badgeD <- holdUniqDyn badgeD0
+  elDynAttr "span"
     (ffor badgeD $ \case
        Just (_, col, tit) -> "title" =: tit
                           <> "style" =: ("color:" <> col <> ";margin-left:5px")
@@ -517,8 +520,8 @@ agentsNodeKids treeName dir extraD mkids = do
     treeItem "agents" False
       (do (rowEl, dmenuE) <- treeSelect' treeName (rootMenu clis) $ do
              agentIcon
-             dynText $ (\ss ex -> "Agents (" <> T.pack (show (length ss + length ex)) <> ")")
-                         <$> sessD <*> extraD
+             dynText =<< holdUniqDyn ((\ss ex -> "Agents (" <> T.pack (show (length ss + length ex)) <> ")")
+                         <$> sessD <*> extraD)
              statusBadge badgeD
              return (never :: Event t (IO ()))
           -- Double-click / Enter on the Claude node → the most-recently-used

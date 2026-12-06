@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -18,31 +19,41 @@
 -- front ends single-dispatch: there the menu owns the chord, and a disabled
 -- item must stay inert rather than fire through this path.
 --
--- The lookup map lives in an 'IORef' the handler reads per keydown, kept
--- current by a keymap listener — a @keybindings.json@ reload applies to the
--- next keystroke with no reflex replumbing.
+-- The lookup map lives in an 'IORef' the handler reads, kept current by a
+-- keymap listener — a @keybindings.json@ reload applies to the next keystroke
+-- with no reflex replumbing.
+--
+-- The PAGE decides which keys come here at all ('keymapJs'): it is told the
+-- bound chords (key code + modifiers) and passes on only those.  This used to
+-- be a blocking handler on every keydown and keyup, typing included, reading
+-- the key code and each modifier from the page in turn — on a phone, about
+-- six Wi-Fi round trips per key with the page frozen.  Now plain typing never
+-- leaves the page; an ungated chord is prevented by the page itself and sent
+-- on without blocking; only a gated chord (whose gate only Haskell can read)
+-- still blocks, for one read.
 module IDE.Web.Widget.Keymap where
 
-import Control.Monad (when)
+import Control.Lens ((^.))
+import Control.Monad (forM_, void, when)
 import Control.Monad.IO.Class (liftIO)
+import qualified Data.Aeson as A (encode)
+import qualified Data.ByteString.Lazy.Char8 as LBS (unpack)
 
-import Data.Bool (bool)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map (Map)
-import qualified Data.Map as M (fromList, lookup)
+import qualified Data.Map as M (findWithDefault, fromListWith, fromList, lookup, toList)
 import Data.Maybe (isJust)
-import qualified Data.Set as S (Set, fromList)
+import qualified Data.Set as S (Set, fromList, member)
+import Data.Text (Text)
+import qualified Data.Text as T (breakOn, drop, pack, unpack)
+import Text.Read (readMaybe)
 
-import Reflex (Event, ffilter, leftmost)
+import Reflex (Event, ffilter, ffor, getPostBuild, leftmost, newTriggerEvent)
 import Reflex.Dom.Core
-       (DomBuilderSpace, Element, EventResult, Key(..),
-        keyCodeLookup, wrapDomEvent, wrapDomEventMaybe)
+       (DomBuilderSpace, Element, EventResult, Key(..), keyCodeLookup)
 
-import GHCJS.DOM (currentDocumentUnchecked)
-import GHCJS.DOM.EventM (event, onSync, preventDefault)
-import GHCJS.DOM.GlobalEventHandlers (keyDown, keyUp)
-import GHCJS.DOM.KeyboardEvent
-       (getKeyCode, getCtrlKey, getShiftKey, getAltKey, getMetaKey)
+import Language.Javascript.JSaddle
+       (asyncFunction, eval, function, js0, jsg, jss, liftJSM, valToText)
 
 import IDE.Web.Chord (toReflexKeys)
 import IDE.Web.Command (Command(..))
@@ -50,7 +61,7 @@ import IDE.Web.Events (KeymapEvents(..))
 import IDE.Web.Keybindings
        (Binding(..), CommandSpec(..), Keymap, When(..),
         subscribeKeymap)
-import IDE.Web.Frame (MonadWidget)
+import IDE.Web.Frame (MonadWidget, performEvent_)
 import IDE.Web.TerminalInput (getActiveTerminal, getActiveConvertible)
 import IDE.Web.WindowScope (onCurrentScopeClose)
 
@@ -85,48 +96,106 @@ keymapWidget
   -> Element EventResult (DomBuilderSpace m) t
   -> m (Event t KeymapEvents)
 keymapWidget browserHosted _top = do
-  -- Listen on the document (events bubble up to it) so we don't need the raw
-  -- root element to satisfy IsGlobalEventHandlers.
-  doc <- currentDocumentUnchecked
   mapRef <- liftIO $ newIORef mempty
   -- The current table now, then every reload — until this window goes
   -- (a phone gets a new window each time it comes back, so a listener left
-  -- behind per window piled up).
+  -- behind per window piled up).  A reload is also told to the page.
+  (reloadE, fireReload) <- newTriggerEvent
   liftIO $ do
-    (km0, unsubscribe) <- subscribeKeymap (writeIORef mapRef . keymapLookup browserHosted)
+    (km0, unsubscribe) <- subscribeKeymap $ \km -> do
+        writeIORef mapRef (keymapLookup browserHosted km)
+        fireReload ()
     writeIORef mapRef (keymapLookup browserHosted km0)
     onCurrentScopeClose unsubscribe
   -- The flipper's commit modifier — whichever one stepped it.  Browser-hosted
   -- accepts ⌘\` as well as Ctrl+\`, so it must accept either release.
   let flipMods = if browserHosted then [Control, Command] else [Command]
-  -- Read the modifier state straight off each keydown event (rather than
-  -- tracking key up/down separately, which could desync and miss a shortcut).
-  -- preventDefault on a recognised shortcut so the browser/host doesn't also act
-  -- on it (and so macOS doesn't beep about an "unhandled" key).
-  cmdE <- wrapDomEventMaybe doc (`onSync` keyDown) $ do
-    ke    <- event
-    code  <- getKeyCode ke
-    ctrl  <- getCtrlKey ke
-    shift <- getShiftKey ke
-    alt   <- getAltKey ke
-    meta  <- getMetaKey ke
-    keyToCommandMap <- liftIO (readIORef mapRef)
-    let key  = keyCodeLookup (fromIntegral code)
-        mods = S.fromList $
-                 [Control | ctrl] ++ [Shift | shift] ++ [Alt | alt] ++ [Command | meta]
-    -- A chord whose gate is shut is NOT ours: leave it unhandled (and not
-    -- prevented) so the host still gets it, exactly as a disabled menu item
-    -- would.
-    mbCmd <- case M.lookup (mods, key) keyToCommandMap of
-      Nothing         -> return Nothing
-      Just (whn, cmd) -> bool Nothing (Just cmd) <$> liftIO (gateOpen whn)
-    when (maybe False (const True) mbCmd) preventDefault
-    return mbCmd
-  -- The flipper commits when its modifier (Command, or Control when
-  -- browser-hosted) is released.
-  upE <- wrapDomEvent doc (`onSync` keyUp) $ do
-    ke   <- event
-    code <- getKeyCode ke
-    return (keyCodeLookup (fromIntegral code))
+  (cmdE, fireCmd) <- newTriggerEvent
+  (upE, fireUp) <- newTriggerEvent
+  let chordOf :: Text -> Maybe (S.Set Key, Key)
+      chordOf t = case T.breakOn ":" t of
+        (c, m) | Just code <- readMaybe (T.unpack c)
+               , Just mask <- readMaybe (T.unpack (T.drop 1 m)) ->
+            Just (maskMods (mask :: Int), keyCodeLookup code)
+        _ -> Nothing
+      lookupChord t = do
+        km <- readIORef mapRef
+        return (chordOf t >>= (`M.lookup` km))
+  pb <- getPostBuild
+  performEvent_ $ ffor (leftmost [pb, reloadE]) $ \_ -> do
+    km <- liftIO (readIORef mapRef)
+    liftJSM $ do
+      _ <- eval keymapJs
+      k <- jsg ("__leksahKeymap" :: Text)
+      -- Ungated: the page has already prevented it; just run it.
+      onAlways <- asyncFunction $ \_ _ args -> forM_ (take 1 args) $ \a -> do
+        t <- valToText a
+        liftIO $ lookupChord t >>= mapM_ (fireCmd . snd)
+      -- Gated: is it ours right now?  Only then prevent it (a chord whose
+      -- gate is shut is left to the host, as a disabled menu item would).
+      onGated <- function $ \_ _ args -> case args of
+        (ev : a : _) -> do
+          t <- valToText a
+          mb <- liftIO $ lookupChord t
+          forM_ mb $ \(whn, cmd) -> do
+            open <- liftIO (gateOpen whn)
+            when open $ do
+              void $ ev ^. js0 ("preventDefault" :: Text)
+              liftIO (fireCmd cmd)
+        _ -> return ()
+      onUp <- asyncFunction $ \_ _ args -> forM_ (take 1 args) $ \a -> do
+        t <- valToText a
+        forM_ (readMaybe (T.unpack t)) $ liftIO . fireUp . keyCodeLookup
+      let chords p = [ c | ((mods, key), (whn, _)) <- M.toList km, p whn
+                         , code <- M.findWithDefault [] key codesOf
+                         , let c = T.pack (show code) <> ":" <> T.pack (show (modsMask mods)) ]
+          set = T.pack . LBS.unpack . A.encode
+      void $ k ^. jss ("onAlways" :: Text) onAlways
+      void $ k ^. jss ("onGated" :: Text) onGated
+      void $ k ^. jss ("onUp" :: Text) onUp
+      void . eval $ "window.__leksahKeymap.set(" <> set (chords (== WhenAlways)) <> ","
+                 <> set (chords (/= WhenAlways)) <> ","
+                 <> set [ T.pack (show c) | m <- flipMods, c <- M.findWithDefault [] m codesOf ]
+                 <> ")"
   let flipdone = CommandFlipDone <$ ffilter (`elem` flipMods) upE
   return $ KeymapCommand <$> leftmost [cmdE, flipdone]
+
+-- | Every key code (0–255) reflex-dom names each 'Key' by.
+codesOf :: Map Key [Int]
+codesOf = M.fromListWith (++) [ (keyCodeLookup c, [c]) | c <- [0 .. 255] ]
+
+-- | The modifiers as the page writes them: Ctrl 1, Shift 2, Alt 4, Meta 8.
+modsMask :: S.Set Key -> Int
+modsMask ms = sum [ b | (m, b) <- [(Control, 1), (Shift, 2), (Alt, 4), (Command, 8)], m `S.member` ms ]
+
+maskMods :: Int -> S.Set Key
+maskMods n = S.fromList [ m | (m, b) <- [(Control, 1), (Shift, 2), (Alt, 4), (Command, 8)], n `div` b `mod` 2 == 1 ]
+
+-- | The page's side ('keymapWidget'): document keydown\/keyup listeners (on
+-- the bubbling phase, where the reflex listener was), installed once per
+-- page — the page outlives a reconnect, and each new window replaces the
+-- handlers and the chord sets.  @set(always, gated, up)@: chords
+-- (@"keyCode:mask"@) and the flipper's release codes.
+keymapJs :: Text
+keymapJs = T.pack $ concat
+  [ "(function(){"
+  , " if (window.__leksahKeymap) return;"
+  , " var K = window.__leksahKeymap = { always: {}, gated: {}, up: {},"
+  , "   onAlways: null, onGated: null, onUp: null };"
+  , " K.set = function(a, g, u){"
+  , "   var m = function(xs){ var o = {}; xs.forEach(function(x){ o[x] = true; }); return o; };"
+  , "   K.always = m(a); K.gated = m(g); K.up = m(u); };"
+  , " function chord(e){"
+  , "   return (e.keyCode || e.which || 0) + ':' +"
+  , "     ((e.ctrlKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0)); }"
+  , " document.addEventListener('keydown', function(e){"
+  , "   var c = chord(e);"
+  , "   if (K.always[c]) { e.preventDefault(); if (K.onAlways) K.onAlways(c); }"
+  , "   else if (K.gated[c] && K.onGated) K.onGated(e, c);"
+  , " });"
+  , " document.addEventListener('keyup', function(e){"
+  , "   var c = String(e.keyCode || e.which || 0);"
+  , "   if (K.up[c] && K.onUp) K.onUp(c);"
+  , " });"
+  , "})()"
+  ]

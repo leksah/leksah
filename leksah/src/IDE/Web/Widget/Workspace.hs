@@ -909,8 +909,11 @@ worktreeProjectNode env dir wt = do
       worktreeStory p >>= fireReg
   performEvent_ $ liftIO scan <$ rpb
   liftIO $ registerGitRefresh dir scan
-  giD  <- holdDyn Nothing (Just <$> giE)
-  regD <- holdDyn ("", Nothing, []) regE
+  -- Each rescan (every git refresh) delivers both afresh: only a change goes
+  -- on, or the row's labels are set again (to the same text) and its counts
+  -- rebuilt, in every window — a phone's included.
+  giD  <- holdUniqDyn =<< holdDyn Nothing (Just <$> giE)
+  regD <- holdUniqDyn =<< holdDyn ("", Nothing, []) regE
   facesD <- pollD [] (currentClaimants pNorm)
   let badgeD = ffor statusD $ \rows ->
         let here = [ r | r <- rows, T.unpack (csrDir r) == pNorm ]
@@ -2363,7 +2366,7 @@ hostAgentsNode host agentsD = do
       (treeSelect "workspace" (return never) $ do
           elAttr "img" ("class" =: "tree-icon" <> "src" =: "/pics/tree-claude.svg") blank
           elAttr "span" ("title" =: ("The agents running in " <> host <> "'s leksah tmux server")) $
-            dynText (ffor agentsD $ \m -> "Agents (" <> T.pack (show (M.size m)) <> ")")
+            dynText =<< holdUniqDyn (ffor agentsD $ \m -> "Agents (" <> T.pack (show (M.size m)) <> ")")
           return (never :: Event t ()))
       (el "ul" $ do
           void . listViewWithKey agentsD $ \(_, _, sid) nD -> hostAgentRow sid nD
@@ -2511,7 +2514,7 @@ agentWorktreesNode env = do
           elAttr "img" ("class" =: "tree-icon" <> "src" =: "/pics/tree-claude.svg") (return ())
           elAttr "span" ("title" =: "The worktrees each agent made or works in \
                                     \(from leksah's worktree registry)") $
-            dynText (ffor shownD $ \m -> "Agents (" <> T.pack (show (M.size m)) <> ")")
+            dynText =<< holdUniqDyn (ffor shownD $ \m -> "Agents (" <> T.pack (show (M.size m)) <> ")")
           return (never :: Event t ()))
       (el "ul" $ do
           void . listViewWithKey shownD $ \(_, _, sid) gD -> do
