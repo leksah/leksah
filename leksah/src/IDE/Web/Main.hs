@@ -4908,9 +4908,20 @@ terminalMouseScaleJs = T.unlines
   -- cb('n:data'): n counts up from 0 per terminal, so leksah (whose async
   -- callbacks may run out of order) can send them on in order.  SGR-pixel
   -- mouse reports are rescaled here, before they go.
-  , "  function onData(term, cb0){"
+  --
+  -- With a url (a phone's or browser's page: "IDE.Web.InputSink") the
+  -- input is POSTed there instead — it carries the key, where a callback
+  -- makes leksah ask the page for it, a round trip per key.  A POST that
+  -- fails goes by the callback, with the same number (leksah drops
+  -- whichever arrives second).
+  , "  function onData(term, cb0, url){"
   , "    var seq = 0;"
-  , "    function cb(d){ if (d.indexOf('\\x1b[<') >= 0) d = rescale(term, d); cb0((seq++) + ':' + d); }"
+  , "    function post(s){"
+  , "      if (!url || !window.fetch) { cb0(s); return; }"
+  , "      fetch(url, { method: 'POST', body: s, credentials: 'same-origin', cache: 'no-store' })"
+  , "        .then(function(r){ if (!r.ok) cb0(s); }, function(){ cb0(s); });"
+  , "    }"
+  , "    function cb(d){ if (d.indexOf('\\x1b[<') >= 0) d = rescale(term, d); post((seq++) + ':' + d); }"
   , "    var held = '', armed = false;"
   , "    function flush(){ armed = false; if (held) { var h = held; held = ''; cb(h); } }"
   , "    function hold(d){ held += d; if (!armed) { armed = true; requestAnimationFrame(flush); } }"

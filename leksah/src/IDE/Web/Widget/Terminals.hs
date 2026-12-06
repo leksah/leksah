@@ -926,11 +926,11 @@ renameControl nameD rename = elClass "span" "terminals-rename-slot" $ do
         -- click's own focus handling settles; select() highlights the text so
         -- typing replaces it.
         pb <- getPostBuild
-        performEvent_ $ ffor pb $ \_ -> liftJSM . void $
-          jsg ("window" :: Text) ^. js1 ("requestAnimationFrame" :: Text)
-            (fun $ \_ _ _ -> void $ eval
-              ("var i=document.querySelector('.terminals-rename');\
-               \ if(i){i.focus();i.select();}" :: Text))
+        -- (all in the page: a callback from the frame would block it)
+        performEvent_ $ ffor pb $ \_ -> liftJSM . void $ eval
+          ("requestAnimationFrame(function(){\
+           \ var i=document.querySelector('.terminals-rename');\
+           \ if(i){i.focus();i.select();}})" :: Text)
         -- Use keydown, not keypress: keypress is unreliable in WKWebView for
         -- Enter and never fires for Esc (a non-printable key), so the commit /
         -- cancel would silently do nothing.

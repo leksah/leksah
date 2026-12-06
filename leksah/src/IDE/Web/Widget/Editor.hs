@@ -16,6 +16,7 @@ import Control.Concurrent (forkIO)
 import Control.Exception (SomeException, try)
 import Control.Monad (void, when, unless)
 import IDE.Utils.RemotePath (isRemotePath)
+import IDE.Web.Dom (focusNextFrame)
 import IDE.Web.HostFlags (getBrowserHosted)
 import IDE.Web.RemoteRefresh (RefreshReason(..), requestRemoteRefresh)
 import Control.Applicative ((<|>))
@@ -473,9 +474,7 @@ editorWidget ctx allEvents saveFileE = do
           focusE <- delay 0 $ leftmost
               [ gate (current focusOnCreateD) (() <$ editorE), selectedE ]
           performEvent_ $ ffor (attach (current editorD) focusE) $ \case
-            (Just editorView, ()) -> liftJSM . void $
-                jsg ("window" :: Text) ^. js1 ("requestAnimationFrame" :: Text)
-                    (fun $ \_ _ _ -> void $ editorView ^. js0 ("focus" :: Text))
+            (Just editorView, ()) -> liftJSM $ focusNextFrame editorView
             _ -> return ()
           performEvent_ $ ffor (attach (current editorD) (updated logRefsD)) $ \case
             (Nothing, _) -> return ()

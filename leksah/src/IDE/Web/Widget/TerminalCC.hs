@@ -133,6 +133,7 @@ import IDE.Web.WindowBridge (setFocusedLeaf)
 import IDE.Web.NewLwRequest (reportWindowGone)
 import IDE.Web.WakeOnLan (ensureAwake)
 import IDE.Web.TmuxServer (remoteViewerAttach)
+import IDE.Web.InputSink (registerInputSink)
 import IDE.Web.Dom
        (nextFrame, observeResize, holdsFocus, activeTagName, focusElement,
         focusFirst, toggleClassWhereIs)
@@ -344,6 +345,11 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
     -- widget's panes, and a signal for it, so paced output stops waiting.
     lastInputRef <- liftIO $ newIORef (posixSecondsToUTCTime 0)
     inputSig <- liftIO newEmptyMVar
+    -- Each pane's input endpoint on a phone's (or browser's) page
+    -- ("IDE.Web.InputSink"), removed with the pane or the window.
+    inputSinksRef <- liftIO $ newIORef (M.empty :: M.Map PaneId (IO ()))
+    liftIO . onCurrentScopeClose $
+        atomicModifyIORef' inputSinksRef (\m -> (M.empty, m)) >>= sequence_
     let paneCbs = PaneCallbacks
           { pcLink   = triggerLink
           , pcLookup = triggerLookup
@@ -352,6 +358,13 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
           , pcInput  = do
               getCurrentTime >>= writeIORef lastInputRef
               void (tryPutMVar inputSig ())
+          , pcInputSink = \p sink -> readIORef phoneRef >>= \case
+              False -> return Nothing
+              True  -> do
+                (tok, unregister) <- registerInputSink sink
+                old <- atomicModifyIORef' inputSinksRef (\m -> (M.insert p unregister m, M.lookup p m))
+                sequence_ old
+                return (Just ("/leksah-input/" <> tok))
           }
 
     -- Start the control client once the widget exists; drain its events into
@@ -1288,6 +1301,9 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                 liftIO $ forM_ goneTunnels $ \p -> do
                     unregisterTunnelSync (tunnelUrlKey sessionId p)
                     fireTunnelEv (p, Nothing)
+                liftIO $ forM_ (M.keys gone) $ \p ->
+                    atomicModifyIORef' inputSinksRef (\m -> (M.delete p m, M.lookup p m))
+                      >>= sequence_
                 liftJSM $ do
                     forM_ (M.toList gone) $ \(p, term) -> do
                         void $ term ^. js0 ("dispose" :: Text)
@@ -2113,6 +2129,10 @@ data PaneCallbacks = PaneCallbacks
   , pcBell   :: PaneId -> IO ()      -- ^ the pane that rang
   , pcHover  :: (Int, Maybe Text) -> IO ()
   , pcInput  :: IO ()                -- ^ the user typed (or clicked) in a pane
+  , pcInputSink :: PaneId -> (Text -> IO ()) -> IO (Maybe Text)
+      -- ^ an input endpoint for a pane's xterm, where the page may post its
+      --   input ("IDE.Web.InputSink"): its path, on a phone's (or browser's)
+      --   page; Nothing in the Mac's own windows
   }
 
 -- | After output has gone to a PHONE's window, wait up to 'phoneOutputGap'
@@ -2428,26 +2448,38 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
         -- the next one due is sent as soon as it is here, and any that
         -- arrive early wait in 'inputQ' for it.  ccSendBytes is
         -- fire-and-forget, so sending under the MVar holds nothing up.
+        --
+        -- On a phone's (or a browser's) page the input is POSTed instead
+        -- ("IDE.Web.InputSink"): a callback brings no data, so leksah has to
+        -- ask the page for it — a round trip per key before it can go on.
+        -- The callback stays as the fallback (a POST that fails is sent
+        -- that way, by the same number: whichever comes second is dropped).
         inputQ <- liftIO $ newMVar (0 :: Int, M.empty :: M.Map Int Text)
-        _ <- jsg ("LeksahMouseScale" :: Text) ^. js2 ("onData" :: Text) term (asyncFunction $ \_ _ args -> case args of
-                -- "n:data" in one string: one read from the page, not two.
-                (d : _) -> do
-                    (nT, rest) <- T.breakOn ":" <$> valToText d
-                    let n = maybe (-1) fst (either (const Nothing) Just (TR.decimal nT))
-                        s = T.drop 1 rest
-                    -- Latency trace (µs-stamped, off unless the focus logger
-                    -- is on): pairs with the ECHO record in the %output
-                    -- write path, so a \"typing is slow\" episode shows
-                    -- exactly which hop eats the time.
-                    focusLog $ "[" <> T.unpack sessionId <> "] KEY pane="
-                        <> T.unpack pane <> " bytes=" <> show (T.length s)
-                    liftIO $ pcInput cbs
-                    liftIO $ modifyMVar_ inputQ $ \(next, early) ->
-                      let go nx q = case M.lookup nx q of
-                            Just t  -> ccSendBytes cc pane (encodeUtf8 t) >> go (nx + 1) (M.delete nx q)
-                            Nothing -> return (nx, q)
-                      in go next (M.insert n s early)
-                _ -> return ())
+        let deliver :: Text -> IO ()
+            deliver d = do
+                let (nT, rest) = T.breakOn ":" d
+                    n = maybe (-1) fst (either (const Nothing) Just (TR.decimal nT))
+                    s = T.drop 1 rest
+                -- Latency trace (µs-stamped, off unless the focus logger
+                -- is on): pairs with the ECHO record in the %output
+                -- write path, so a \"typing is slow\" episode shows
+                -- exactly which hop eats the time.
+                focusLog $ "[" <> T.unpack sessionId <> "] KEY pane="
+                    <> T.unpack pane <> " bytes=" <> show (T.length s)
+                pcInput cbs
+                modifyMVar_ inputQ $ \(next, early) ->
+                  let go nx q = case M.lookup nx q of
+                        Just t  -> ccSendBytes cc pane (encodeUtf8 t) >> go (nx + 1) (M.delete nx q)
+                        Nothing -> return (nx, q)
+                  in if n < next then return (next, early)   -- already sent
+                     else go next (M.insert n s early)
+        inputUrl <- liftIO $ pcInputSink cbs pane deliver
+        _ <- jsg ("LeksahMouseScale" :: Text) ^. js3 ("onData" :: Text) term
+                (asyncFunction $ \_ _ args -> case args of
+                    -- "n:data" in one string: one read from the page, not two.
+                    (d : _) -> valToText d >>= liftIO . deliver
+                    _ -> return ())
+                (fromMaybe "" inputUrl)
         -- Intercept the tmux C-b prefix (when the pref is on).  Crucial for CC
         -- tabs: keystrokes here are send-keys'd into the pane, so a raw C-b never
         -- reaches tmux's prefix handling — the interceptor turns C-b chords into
@@ -2457,8 +2489,8 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
         -- Terminal menu's pane commands (split/resize/…, which act on
         -- the current pane) target the pane the user is typing in.
         ta <- term ^. js ("textarea" :: Text)
-        _ <- ta ^. js2 ("addEventListener" :: Text) ("focus" :: Text)
-                (fun $ \_ _ _ -> liftIO $ do
+        -- (asynchronous: nothing here needs the page to wait)
+        focusCb <- asyncFunction $ \_ _ _ -> liftIO $ do
                     -- Only tell tmux to select this pane when the focus is a
                     -- GENUINE user pane change — i.e. the pane we just gained
                     -- focus on is NOT already tmux's active pane.  When
@@ -2478,7 +2510,8 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
                         focusLog $ "[" <> T.unpack sessionId <> "] xterm textarea FOCUS pane="
                             <> T.unpack pane <> " (active " <> show (T.unpack <$> active)
                             <> ") -> select-pane"
-                        ccSend cc ("select-pane -t " <> pane))
+                        ccSend cc ("select-pane -t " <> pane)
+        _ <- ta ^. js2 ("addEventListener" :: Text) ("focus" :: Text) focusCb
         liftIO . atomicModifyIORef' termsRef $ \m ->
             (M.insert pane term m, ())
         -- fill the fresh xterm from the pane's current screen + recent

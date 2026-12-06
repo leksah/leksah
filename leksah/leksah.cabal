@@ -141,6 +141,7 @@ library
         IDE.Web.GitInfo
         IDE.Web.TerminalRefresh
         IDE.Web.HostFlags
+        IDE.Web.InputSink
         IDE.Web.Dom
         IDE.Web.Layout
         IDE.Web.KittyGraphics

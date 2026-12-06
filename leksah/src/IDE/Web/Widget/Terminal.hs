@@ -127,7 +127,7 @@ import IDE.DebugLog (focusLog)
 import IDE.Problems.Types (Loc(..), Pos(..), pointRange)
 import IDE.Web.Ctx (Ctx(..))
 import IDE.Web.Widget.Menu (menu)
-import IDE.Web.Dom (nextFrame, observeResize)
+import IDE.Web.Dom (focusNextFrame, observeResize)
 import qualified IDE.LSP as LSP
 
 import Reflex
@@ -935,7 +935,7 @@ terminalWidget ctx termId selectedE = do
   performEvent_ $ ffor (attach (current termFitD) focusE) $ \case
       (Just (term, _), ()) -> do
           focusLog $ "[classic " <> T.unpack termId <> "] focusE -> term.focus()"
-          liftJSM . nextFrame . void $ term ^. js0 ("focus" :: Text)
+          liftJSM $ focusNextFrame term
       _ -> return ()
 
   -- Write each batch of shell output to the terminal.  Gated on the terminal

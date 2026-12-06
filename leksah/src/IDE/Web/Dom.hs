@@ -7,6 +7,7 @@
 -- jsaddle where they are: there are no typed bindings for them.
 module IDE.Web.Dom
   ( nextFrame
+  , focusNextFrame
   , observeResize
   , holdsFocus
   , activeTagName
@@ -18,11 +19,12 @@ module IDE.Web.Dom
 import Control.Monad (void)
 import Data.Text (Text)
 
-import GHCJS.DOM (currentDocumentUnchecked, currentWindowUnchecked)
-import GHCJS.DOM.AnimationFrameProvider (requestAnimationFrame)
+import Control.Monad.IO.Class (liftIO)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Control.Lens ((^.))
+import GHCJS.DOM (currentDocumentUnchecked)
 import GHCJS.DOM.DocumentOrShadowRoot (getActiveElement)
 import GHCJS.DOM.Element (getTagName)
-import GHCJS.DOM.FrameRequestCallback (newFrameRequestCallback)
 import GHCJS.DOM.HTMLOrSVGOrMathMLElement (focus)
 import GHCJS.DOM.Node (contains)
 import GHCJS.DOM.ParentNode (querySelector)
@@ -31,14 +33,32 @@ import GHCJS.DOM.ResizeObserverCallback (newResizeObserverCallbackAsync)
 import GHCJS.DOM.Types
        (Element(..), HTMLElement(..), IsElement, IsNode, IsParentNode, JSM,
         toElement, toParentNode, uncheckedCastTo)
-import Language.Javascript.JSaddle (call, eval, toJSVal)
+import Language.Javascript.JSaddle
+       (JSVal, asyncFunction, call, eval, freeFunction, js1, jsg, toJSVal)
 
 -- | Run an action on the next animation frame (@requestAnimationFrame@).
+--
+-- Asynchronously: the frame calls back and does not wait.  A synchronous
+-- callback held the page frozen for the action — on a phone, a blocking
+-- request and a round trip per read — and none of these (a focus, a scroll,
+-- a repaint) needs the frame to wait.  The callback is freed once it has run
+-- (the old one never was: a callback per frame, kept for good).
 nextFrame :: JSM () -> JSM ()
 nextFrame k = do
-    win <- currentWindowUnchecked
-    cb <- newFrameRequestCallback (const k)
-    void $ requestAnimationFrame win cb
+    self <- liftIO (newIORef Nothing)
+    cb <- asyncFunction $ \_ _ _ -> do
+        k
+        liftIO (readIORef self) >>= mapM_ freeFunction
+    liftIO (writeIORef self (Just cb))
+    void $ jsg ("window" :: Text) ^. js1 ("requestAnimationFrame" :: Text) cb
+
+-- | Focus an element (or anything with a @focus()@: an xterm, an editor
+-- view) on the next animation frame, once a tab just shown has been laid out
+-- (focusing a hidden element does nothing).  All in the page: no callback.
+focusNextFrame :: JSVal -> JSM ()
+focusNextFrame v = do
+    f <- eval ("(function(v){ requestAnimationFrame(function(){ if (v && v.focus) v.focus(); }); })" :: Text)
+    void $ call f f [v]
 
 -- | Run an action whenever the element's size changes (a 'ResizeObserver';
 -- like every observer, it also fires once when observation starts).

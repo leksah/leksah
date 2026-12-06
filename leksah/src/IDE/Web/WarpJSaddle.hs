@@ -52,7 +52,7 @@ import Data.ByteString.Lazy (ByteString)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map as M
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as T (decodeUtf8)
+import qualified Data.Text.Encoding as T (decodeUtf8, decodeUtf8With)
 import qualified Network.HTTP.Types as H
 import Network.HTTP.Types (Status(..))
 import Network.Wai (Application, Response)
@@ -73,6 +73,8 @@ import Language.Javascript.JSaddle.Run (runJavaScript)
 import Language.Javascript.JSaddle.Types (Batch, JSM, JSContextRef(..), Results)
 
 import IDE.Web.WindowScope (ConnectionGone(..), connectionClosed)
+import IDE.Web.InputSink (deliverInput)
+import qualified Data.Text.Encoding.Error as TE (lenientDecode)
 
 jsaddleOrWatched :: ConnectionOptions -> JSM () -> Application -> IO Application
 jsaddleOrWatched opts0 entryPoint otherApp = do
@@ -231,6 +233,12 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                                     noteSyncCall st result
                                     noteWaits st nextBatch)
                                 sendResponse $ W.responseLBS H.status200 [("Content-Type", "application/json")] next
+            -- Terminal input posted straight from a page ("IDE.Web.InputSink").
+            ("POST", ["leksah-input", tok]) -> do
+                body <- W.lazyRequestBody req
+                ok <- deliverInput tok (T.decodeUtf8With TE.lenientDecode (LBS.toStrict body))
+                sendResponse $ W.responseLBS (if ok then H.status204 else H.status404)
+                    [("Cache-Control", "no-store")] ""
             (method, _) -> catch404 otherApp req sendResponse
               where catch404 = W.modifyResponse $ \resp ->
                       case (method, W.responseStatus resp) of
