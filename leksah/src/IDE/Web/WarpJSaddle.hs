@@ -91,10 +91,14 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
             case textOf initMsg of
                 Just "" -> do
                   stats <- newPageStats
+                  -- When leksah last sent the page anything: how often to
+                  -- ping it ('waitTillClosed').
+                  lastSent <- newIORef =<< getCurrentTime
                   let sendBatch b = do
                           let bytes = encode b
                           countIn (psSent stats) (LBS.length bytes)
                           noteWaits stats b
+                          getCurrentTime >>= writeIORef lastSent
                           sendTextData conn bytes
                   withBatchSender sendBatch $ \publishBatch -> do
                     ctxVar <- newEmptyMVar
@@ -114,7 +118,7 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                     building <- newIORef True
                     closed <- newEmptyMVar
                     _ <- forkIO $ do
-                        waitTillClosed conn
+                        waitTillClosed conn lastSent
                         stillBuilding <- readIORef building
                         if stillBuilding then throwTo me ConnectionGone else return ()
                         -- Forget the connection everywhere it was keyed.  The
@@ -159,16 +163,26 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
         -- reload: close code 1001) is seen at once, by reading — nothing else
         -- reads this socket after its first message (results come on the
         -- page's second one) — and one that vanishes (a dropped network) by
-        -- a ping every 3s failing.  (jsaddle-warp: pings only, every 10s and
-        -- only after the build; a cleanly closed peer can keep accepting
-        -- pings for a while — a reload took 20s to be noticed.)
+        -- pings failing.  (jsaddle-warp: pings only, every 10s and only
+        -- after the build; a cleanly closed peer can keep accepting pings for
+        -- a while — a reload took 20s to be noticed.)
         -- Gone when the socket closes, or when pings go unanswered for
         -- 'pongTimeout': a phone that vanished (out of range, its battery,
         -- the Mac asleep) leaves a socket that is still "open" for minutes,
         -- and a frame waiting on it would hold the frame lock every window
         -- shares.  (Pongs are seen on the reader thread: 'notePong'.)
-        waitTillClosed :: Connection -> IO ()
-        waitTillClosed conn = do
+        --
+        -- That only matters while leksah is talking to the page: within
+        -- 'activeFor' of sending it anything, a ping every 3s (as before).
+        -- An idle connection is pinged every 'idlePingEvery' and allowed
+        -- 'idlePongTimeout' — each ping wakes a phone's radio, and an idle
+        -- page has nothing a frame could be waiting on.  The next send makes
+        -- it active again at the next 3s tick, where the active limit
+        -- applies to the time since it was last HEARD: a phone that died
+        -- while idle is let go within about 'pongTimeout' + 3s of the frame
+        -- that waits on it, as before.
+        waitTillClosed :: Connection -> IORef UTCTime -> IO ()
+        waitTillClosed conn lastSent = do
             gone <- newEmptyMVar
             heard <- newIORef =<< getCurrentTime
             let done = void (tryPutMVar gone ())
@@ -176,19 +190,24 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                 me <- myThreadId
                 atomicModifyIORef' pongClocks (\m -> (M.insert me heard m, ()))
                 (ignore `handle` forever (void (receiveDataMessage conn) >> touch heard)) >> done
-            p <- forkIO $ (ignore `handle` ping heard (1 :: Int)) >> done
+            t0 <- getCurrentTime
+            p <- forkIO $ (ignore `handle` ping heard (1 :: Int) t0) >> done
             readMVar gone
             atomicModifyIORef' pongClocks (\m -> (M.delete r m, ()))
             killThread r >> killThread p
           where
             touch heard = getCurrentTime >>= writeIORef heard
-            ping heard i = do
+            ping heard i pinged = do
                 threadDelay (3 * 1000 * 1000)
                 now <- getCurrentTime
                 quiet <- diffUTCTime now <$> readIORef heard
-                if quiet > pongTimeout then return () else do
+                active <- (< activeFor) . diffUTCTime now <$> readIORef lastSent
+                let limit = if active then pongTimeout else idlePongTimeout
+                if quiet > limit then return ()
+                else if active || diffUTCTime now pinged >= idlePingEvery then do
                     sendPing conn (T.pack $ show i)
-                    ping heard (i + 1)
+                    ping heard (i + 1) now
+                else ping heard i pinged
 
         ignore :: SomeException -> IO ()
         ignore e = case fromException e of
@@ -261,6 +280,17 @@ withBatchSender send action = do
 -- anything) before it counts as gone.
 pongTimeout :: Fractional a => a
 pongTimeout = 20
+
+-- | How long after leksah last sent a page anything its connection counts
+-- as active (pinged every 3s, 'pongTimeout'), rather than idle.
+activeFor :: NominalDiffTime
+activeFor = 10
+
+-- | An idle connection's ping interval, and how long it may go unheard:
+-- three pings missed, as 'pongTimeout' allows an active one about six.
+idlePingEvery, idlePongTimeout :: NominalDiffTime
+idlePingEvery = 12
+idlePongTimeout = 40
 
 -- | Each watched connection's reader thread, with when it last heard from
 -- the browser.  A pong is handled inside 'receiveDataMessage' on that

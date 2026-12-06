@@ -2822,7 +2822,8 @@ bundleUrls dataDir = forM pageBundles $ \b -> do
 --   cleanly, and reloads when shown again: leksah keeps its window for it
 --   ('claimRemoteWindow');
 -- * a connection can die silently (the Mac asleep): when nothing has come
---   for 15 s, the page checks the server answers, and reconnects if not.
+--   for 20 s (or for 4 s, at a touch or a key), the page checks the server
+--   answers, and reconnects if not.
 reconnectJs :: Text
 reconnectJs = T.unlines
   [ "(function(){"
@@ -2896,12 +2897,24 @@ reconnectJs = T.unlines
   , "  window.addEventListener('pagehide', function(){ window.__leksahSuspend(); });"
   , "  // A connection can die without a word (the Mac asleep, the network gone):"
   , "  // if nothing has come from leksah for a while, check that it answers."
-  , "  setInterval(function(){"
-  , "    if (suspended || reloading || document.hidden) return;"
-  , "    if (Date.now() - lastHeard < 15000) return;"
-  , "    probe(5000).then(function(r){ if (r.ok) lastHeard = Date.now(); else waitAndReload(); },"
-  , "                     function(){ waitAndReload(); });"
-  , "  }, 5000);"
+  -- Each check is a request, and on a phone a radio wake-up, so an idle page
+  -- (nothing on screen changing, nothing heard) checks only every 20s.  What
+  -- matters is noticing by the time the page is USED: a touch or a key after
+  -- 4s of quiet checks at once (one check at a time), so a dead connection
+  -- shows its banner within the check's 5s timeout of being touched.
+  , "  var probing = false;"
+  , "  function check(quietMs){"
+  , "    if (probing || suspended || reloading || document.hidden) return;"
+  , "    if (Date.now() - lastHeard < quietMs) return;"
+  , "    probing = true;"
+  , "    probe(5000).then(function(r){ probing = false;"
+  , "                                  if (r.ok) lastHeard = Date.now(); else waitAndReload(); },"
+  , "                     function(){ probing = false; waitAndReload(); });"
+  , "  }"
+  , "  setInterval(function(){ check(20000); }, 20000);"
+  , "  ['touchstart', 'pointerdown', 'keydown'].forEach(function(ev){"
+  , "    document.addEventListener(ev, function(){ check(4000); }, { capture: true, passive: true });"
+  , "  });"
   , "})();"
   ]
 
@@ -4458,6 +4471,7 @@ terminalKeyBarJs = T.unlines
   , "  function register(term){"
   , "    if (terms.indexOf(term) >= 0) return;"
   , "    terms.push(term);"
+  , "    if (touch) soon();"
   , "    var ta = term.textarea;"
   , "    if (ta) ta.addEventListener('focus', function(){ last = term; update(); });"
   , "    if (term.element) term.element.addEventListener('pointerdown', function(){ last = term; }, true);"
@@ -4631,13 +4645,37 @@ terminalKeyBarJs = T.unlines
   , "    bar.style.top = Math.round(top + h - BAR_H) + 'px';"
   , "    if (kbKey) kbKey.classList.toggle('on', keyboardUp());"
   , "  }"
+  -- Kept up to date by what changes it, not by a 700ms poll (a phone's
+  -- battery): the visual viewport (the keyboard, a rotation), focus, a tap
+  -- (switching tab or pane), a class change anywhere (narrow mode, the active
+  -- tab or pane, whether the phone or the Mac switched it), and the body's
+  -- children (a rebuild drops the bar).  Those come in bursts, so they are
+  -- folded into one update per 50ms.  ('update' changes no class unless its
+  -- answer changed — classList.toggle to the same state is no mutation — so
+  -- it doesn't wake itself.)  A slow tick stays as a safety net, and stops
+  -- while the page is hidden.
+  , "  var soonT = null;"
+  , "  function soon(){"
+  , "    if (soonT) return;"
+  , "    soonT = setTimeout(function(){ soonT = null; update(); }, 50);"
+  , "  }"
   , "  if (touch) {"
   , "    if (window.visualViewport) {"
   , "      window.visualViewport.addEventListener('resize', update);"
   , "      window.visualViewport.addEventListener('scroll', update);"
   , "    }"
+  , "    window.addEventListener('resize', soon);"
   , "    document.addEventListener('focusout', function(){ setTimeout(update, 100); });"
-  , "    setInterval(update, 700);"
+  , "    document.addEventListener('focusin', soon, true);"
+  , "    document.addEventListener('touchend', function(){ soon(); setTimeout(update, 350); }, true);"
+  , "    try {"
+  , "      var mo = new MutationObserver(soon);"
+  , "      mo.observe(root, { subtree: true, attributes: true, attributeFilter: ['class'] });"
+  , "      if (document.body) mo.observe(document.body, { childList: true });"
+  , "      else document.addEventListener('DOMContentLoaded', function(){"
+  , "        mo.observe(document.body, { childList: true }); });"
+  , "    } catch(e){}"
+  , "    setInterval(function(){ if (!document.hidden) update(); }, 5000);"
   , "  }"
   , "  // For diagnosis (leksah-cmd js eval 'JSON.stringify(LeksahKeyBar.state())')."
   , "  function state(){"

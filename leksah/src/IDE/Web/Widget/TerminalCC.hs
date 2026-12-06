@@ -79,7 +79,9 @@ module IDE.Web.Widget.TerminalCC
   ) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
-import Control.Concurrent.MVar (modifyMVar_, newMVar, withMVar)
+import Control.Concurrent.MVar
+       (MVar, modifyMVar_, newEmptyMVar, newMVar, takeMVar, tryPutMVar, tryTakeMVar, withMVar)
+import System.Timeout (timeout)
 import Control.Exception (AsyncException(ThreadKilled), throwIO)
 import Control.Lens ((^.))
 import Control.Monad (forM, forM_, forever, mfilter, unless, when, void)
@@ -107,7 +109,7 @@ import Text.Read (readMaybe)
 import Reflex
        (Dynamic, Event, attachWith, attachWithMaybe, current, ffilter, ffor, fmapMaybe,
         foldDyn, delay, gate, getPostBuild, holdDyn, holdUniqDyn, leftmost,
-        never, newTriggerEvent, switchHold,
+        never, newTriggerEvent, sample, switchHold,
         tag, updated)
 import Reflex.Dom.Core
        (blank, divClass, domEvent, dyn, dyn_, elAttr,
@@ -331,11 +333,25 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
     -- focus reconciler below for the focused leaf only (each leaf's widget
     -- filters by its own id).
     (viewFocusE, fireViewFocus) <- newTriggerEvent
+    -- Is this OS window a phone's ('paceOutput')?  Set when the window is
+    -- claimed, before it builds.
+    phoneD <- holdUniqDyn $
+        (\ui -> maybe False _wwRemote (M.lookup (cWindowId ctx) (ui ^. webWindows)))
+          <$> cUi ctx
+    phoneRef <- liftIO . newIORef =<< sample (current phoneD)
+    performEvent_ $ liftIO . writeIORef phoneRef <$> updated phoneD
+    -- When the user last typed (or clicked, or scrolled a TUI) in one of this
+    -- widget's panes, and a signal for it, so paced output stops waiting.
+    lastInputRef <- liftIO $ newIORef (posixSecondsToUTCTime 0)
+    inputSig <- liftIO newEmptyMVar
     let paneCbs = PaneCallbacks
           { pcLink   = triggerLink
           , pcLookup = triggerLookup
           , pcBell   = triggerBell . Just
           , pcHover  = fireHoverResp
+          , pcInput  = do
+              getCurrentTime >>= writeIORef lastInputRef
+              void (tryPutMVar inputSig ())
           }
 
     -- Start the control client once the widget exists; drain its events into
@@ -377,10 +393,12 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
         -- Priority-raised bound thread: this drain feeds the jsaddle bridge and
         -- xterm, so keeping it scheduled under heavy background CPU load is what
         -- keeps typing/scrolling smooth while compilations run.
-        drainTid <- forkPriorityThread High . forever $ ccEventsBatch cc >>= mapM_
-                 (routeTunnelEv cc sessionId tunnelsRef scansRef closedRef
-                                fireEv fireTunnelEv fireBatchEv)
-                 . coalesceOutputs
+        drainTid <- forkPriorityThread High . forever $ do
+            evs <- ccEventsBatch cc
+            mapM_ (routeTunnelEv cc sessionId tunnelsRef scansRef closedRef
+                                 fireEv fireTunnelEv fireBatchEv)
+                  (coalesceOutputs evs)
+            when (any isOutput evs) $ paceOutput phoneRef lastInputRef inputSig
         -- Reap any control client left for this LEKSAH WINDOW by the OS window
         -- its tab just moved away from (reflex-dom gives this widget no
         -- destructor; see registerCCStop): stop drops the drain thread first so
@@ -2094,7 +2112,48 @@ data PaneCallbacks = PaneCallbacks
   , pcLookup :: (Text, Int, Int) -> IO ()
   , pcBell   :: PaneId -> IO ()      -- ^ the pane that rang
   , pcHover  :: (Int, Maybe Text) -> IO ()
+  , pcInput  :: IO ()                -- ^ the user typed (or clicked) in a pane
   }
+
+-- | After output has gone to a PHONE's window, wait up to 'phoneOutputGap'
+-- before taking more: whatever arrives meanwhile goes in the next batch,
+-- merged ('coalesceOutputs'), so a pane that never stops (a busy Claude
+-- session's spinner and timer, ~10 updates a second) costs the phone at
+-- most five sends and redraws a second, not one per update.  Its radio and
+-- its GPU are what a phone's battery goes on.
+--
+-- Nothing a user is waiting on is held up:
+--
+--   * output after a quiet spell goes at once (the wait comes AFTER a batch);
+--   * while the user is typing (input within 'phoneTypingFor') there is no
+--     wait at all, and a key pressed DURING one ends it — its echo goes at
+--     once;
+--   * tmux's flow control is untouched: the control client's reader keeps
+--     reading tmux, only this drain of its queue waits.
+--
+-- The Mac's own windows are not paced.
+paceOutput :: IORef Bool -> IORef UTCTime -> MVar () -> IO ()
+paceOutput phoneRef lastInputRef inputSig = do
+    phone <- readIORef phoneRef
+    when phone $ do
+        void (tryTakeMVar inputSig)     -- (before the check: a key after it ends the wait)
+        now <- getCurrentTime
+        typed <- diffUTCTime now <$> readIORef lastInputRef
+        when (typed > phoneTypingFor) . void $
+            timeout phoneOutputGap (takeMVar inputSig)
+
+-- | The shortest gap between output sends to a phone (µs), when paced.
+phoneOutputGap :: Int
+phoneOutputGap = 200 * 1000
+
+-- | For this long after a key, a phone's output is not paced.
+phoneTypingFor :: NominalDiffTime
+phoneTypingFor = 2
+
+isOutput :: TmuxEvent -> Bool
+isOutput = \case
+    EvOutput {} -> True
+    _           -> False
 
 -- | ONE pane, as a keyed widget that LIVES ACROSS LAYOUT CHANGES: the div's
 -- geometry is a dynamic style (moves are pure attribute updates), a rect
@@ -2382,6 +2441,7 @@ paneWidget cc sessionId cbs termsRef pausedRef tunnelsRef activePaneRef pendingM
                     -- exactly which hop eats the time.
                     focusLog $ "[" <> T.unpack sessionId <> "] KEY pane="
                         <> T.unpack pane <> " bytes=" <> show (T.length s)
+                    liftIO $ pcInput cbs
                     liftIO $ modifyMVar_ inputQ $ \(next, early) ->
                       let go nx q = case M.lookup nx q of
                             Just t  -> ccSendBytes cc pane (encodeUtf8 t) >> go (nx + 1) (M.delete nx q)
