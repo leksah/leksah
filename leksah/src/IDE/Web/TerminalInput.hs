@@ -38,6 +38,7 @@ module IDE.Web.TerminalInput
   , selectSplitActiveTerminal
   , setActiveTerminal
   , isActiveTerminal
+  , setWindowActiveTerminal
   , getActiveTerminal
   , getActiveConvertible
   , setActiveTerminalNotifier
@@ -162,6 +163,16 @@ pendingFocusKeys = unsafePerformIO (newIORef M.empty)
 {-# NOINLINE activeRef #-}
 activeRef :: IORef (Maybe Text)
 activeRef = unsafePerformIO (newIORef Nothing)
+
+-- The terminal on screen in EACH OS window (its @wide0@ tab), by window
+-- number.  'activeRef' is one process-wide value — fine for the native menus,
+-- which only the Mac's own windows drive — but a focus decision must ask about
+-- the widget's OWN window: when a tab moves from the phone to the Mac, the
+-- Mac publishes the arriving terminal and then the phone, left showing
+-- Welcome, publishes Nothing, so a global check refused the Mac's focus.
+{-# NOINLINE activeByWindowRef #-}
+activeByWindowRef :: IORef (M.Map Int (Maybe Text))
+activeByWindowRef = unsafePerformIO (newIORef M.empty)
 
 -- Told whether a terminal is active whenever that changes; the native macOS
 -- menu uses it to enable/disable the Terminal menu's key equivalents (so ⌘D
@@ -362,8 +373,18 @@ setActiveTerminal mb = do
 -- Used by the CC widget's focus retry to check a slow (remote) connection is
 -- STILL the tab the user is looking at before it grabs the keyboard — a
 -- connection that only completes after they have moved on must not steal focus.
-isActiveTerminal :: Text -> IO Bool
-isActiveTerminal n = (== Just n) <$> readIORef activeRef
+--
+-- Asked per OS window ('setWindowActiveTerminal'): another window's tab
+-- changes (a phone dropping the tab it just gave away) must not make this
+-- window's terminal look hidden.
+isActiveTerminal :: Int -> Text -> IO Bool
+isActiveTerminal w n = (== Just (Just n)) . M.lookup w <$> readIORef activeByWindowRef
+
+-- | Publish which terminal OS window @w@ shows (its @wide0@ tab), or
+-- 'Nothing' — the per-window side of 'setActiveTerminal', read by
+-- 'isActiveTerminal'.
+setWindowActiveTerminal :: Int -> Maybe Text -> IO ()
+setWindowActiveTerminal w mb = atomicModifyIORef' activeByWindowRef $ \m -> (M.insert w mb m, ())
 
 -- | The session id of the terminal currently on screen ('Nothing' if the
 -- visible tab isn't a terminal) — the read side of 'setActiveTerminal', used by

@@ -296,7 +296,7 @@ import IDE.Web.TmuxLayout
        (TmuxCell(..), parseWindowLayout, printWindowLayout, cellPanes,
         rerootCell, combineCells)
 import IDE.Web.TerminalInput
-       (setActiveTerminal, setActiveConvertible, setActiveViewSplit,
+       (setActiveTerminal, setWindowActiveTerminal, setActiveConvertible, setActiveViewSplit,
         setActiveSplitWindow,
         selectSplitActiveTerminal, focusTerminalPane, dispatchTmuxPrefix,
         getActiveTerminal, stopCCFor, focusTerminalPaneAfterMove)
@@ -10222,8 +10222,14 @@ main showMenubar macTitlebar wid ctx = mdo
     -- itself from the refs ('setActiveTerminalNotifier' /
     -- 'setSplitActiveNotifier' replay the current state at registration).
     gatePb <- getPostBuild
-    performEvent_ $ liftIO . setActiveTerminal
-        <$> leftmost [updated activeTermD, tag (current activeTermD) gatePb]
+    -- …and per OS window, for focus decisions ('isActiveTerminal'): the
+    -- global record is last-writer-wins across windows (a phone dropping the
+    -- tab it just gave away overwrote the Mac's arriving terminal).
+    let activeTermPubE = leftmost [updated activeTermD, tag (current activeTermD) gatePb]
+    performEvent_ $ ffor activeTermPubE $ \mb -> liftIO $ do
+        let WindowId me = wid
+        setWindowActiveTerminal me mb
+        setActiveTerminal mb
     -- …and whether the active tab, though not a terminal, can CONVERT to a
     -- tmux pane (⌘D): any editor/git-log tab qualifies — the conversion
     -- pipeline ensures the backing pane on demand, so no registry race here.

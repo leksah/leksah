@@ -739,6 +739,8 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
             -- it.  While set, the deferred window/pane update focuses regardless;
             -- see 'registerTerminalFocus' below.
             pendingFocusRef <- liftIO $ newIORef False
+            -- This widget's OS window, for the per-window 'isActiveTerminal'.
+            let osWinNo = let Model.WindowId n = cWindowId ctx in n
             -- A pane the focus reconciler wants the keyboard in whose xterm
             -- does not exist yet (a fresh ⌘D split): consumed by 'paneWidget'
             -- the moment that xterm mounts — the deterministic replacement
@@ -898,7 +900,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                     -- still the terminal on screen — a slow (remote) connection
                     -- whose window finally arrives after the user moved on must
                     -- not steal focus (had/BODY still cover "we already own it").
-                    desired <- liftIO $ isActiveTerminal sessionId
+                    desired <- liftIO $ isActiveTerminal osWinNo sessionId
                     let want = had || tagName == "BODY" || (pend && desired)
                     focusLog $ "[" <> T.unpack sessionId <> "] winFocusE pane=" <> T.unpack p
                         <> " had=" <> show had <> " activeEl=" <> T.unpack tagName
@@ -949,7 +951,7 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                               \d -> delay d focusReqE
             performEvent_ $ ffor forcedFocusE $ \_ -> do
                 pend    <- liftIO $ readIORef pendingFocusRef
-                desired <- liftIO $ isActiveTerminal sessionId
+                desired <- liftIO $ isActiveTerminal osWinNo sessionId
                 when (pend && desired) $ liftJSM $ do
                     applyActive
                     focusActivePane
@@ -1224,14 +1226,14 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                 had <- liftJSM containerHasFocus
                 tagName <- liftJSM activeTagName
                 pend <- liftIO $ readIORef pendingFocusRef
-                desired <- liftIO $ isActiveTerminal sessionId
+                desired <- liftIO $ isActiveTerminal osWinNo sessionId
                 let want = forced || had || tagName == "BODY" || (pend && desired)
                 focusLog $ "[" <> T.unpack sessionId <> "] reconcileFocus kind="
                     <> (case kind of PaneView{} -> "view"
                                      PaneNested c -> "nested " <> T.unpack c
                                      PaneTmux w -> "tmux " <> T.unpack w)
                     <> " had=" <> show had <> " activeEl=" <> T.unpack tagName
-                    <> " pend=" <> show pend
+                    <> " pend=" <> show pend <> " desired=" <> show desired
                     <> " -> " <> (if want then "focus" else "no-focus")
                 when want $ do
                   liftIO $ writeIORef pendingFocusRef False
