@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 -- | Terminal input straight from a page, as an HTTP POST ('deliverInput',
@@ -19,15 +20,17 @@ module IDE.Web.InputSink
   ) where
 
 import Control.Monad (void)
-import qualified Data.ByteString as B
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import qualified Data.Text as T
-import Numeric (showHex)
 import System.IO.Unsafe (unsafePerformIO)
+#if !defined(ghcjs_HOST_OS)
+import qualified Data.ByteString as B
+import Numeric (showHex)
 
 import Crypto.Random (getRandomBytes)
+#endif
 
 {-# NOINLINE sinksRef #-}
 sinksRef :: IORef (M.Map Text (Text -> IO ()))
@@ -36,8 +39,7 @@ sinksRef = unsafePerformIO (newIORef M.empty)
 -- | A new sink: its token, and how to remove it again.
 registerInputSink :: (Text -> IO ()) -> IO (Text, IO ())
 registerInputSink sink = do
-  bytes <- getRandomBytes 16 :: IO B.ByteString
-  let tok = T.pack (concatMap (\w -> (if w < 16 then ('0' :) else id) (showHex w "")) (B.unpack bytes))
+  tok <- newToken
   atomicModifyIORef' sinksRef (\m -> (M.insert tok sink m, ()))
   return (tok, atomicModifyIORef' sinksRef (\m -> (M.delete tok m, ())))
 
@@ -47,3 +49,20 @@ deliverInput :: Text -> Text -> IO Bool
 deliverInput tok input = M.lookup tok <$> readIORef sinksRef >>= \case
   Nothing   -> return False
   Just sink -> True <$ void (sink input)
+
+-- | An unguessable token: 16 random bytes, in hex.
+newToken :: IO Text
+#if defined(ghcjs_HOST_OS)
+-- The in-browser build has no server for a page to post to (and no crypton):
+-- sinks are only asked for by phone windows, which it never has.  A counter
+-- keeps the module whole.
+newToken = atomicModifyIORef' counterRef (\n -> (n + 1, T.pack ("js" <> show n)))
+
+{-# NOINLINE counterRef #-}
+counterRef :: IORef Int
+counterRef = unsafePerformIO (newIORef 0)
+#else
+newToken = do
+  bytes <- getRandomBytes 16 :: IO B.ByteString
+  return $ T.pack (concatMap (\w -> (if w < 16 then ('0' :) else id) (showHex w "")) (B.unpack bytes))
+#endif
