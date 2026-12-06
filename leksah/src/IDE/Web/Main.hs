@@ -299,7 +299,7 @@ import IDE.Web.TerminalInput
        (setActiveTerminal, setWindowActiveTerminal, setActiveConvertible, setActiveViewSplit,
         setActiveSplitWindow,
         selectSplitActiveTerminal, focusTerminalPane, dispatchTmuxPrefix,
-        getActiveTerminal, stopCCFor, focusTerminalPaneAfterMove)
+        stopCCFor, focusTerminalPaneAfterMove)
 import IDE.Web.SnapRequest (SnapReq(..))
 import IDE.Web.TmuxServer
        (TmuxServer(..), serverOfTabKey, rawTmuxId, qualifyTmuxId, tmuxOutOn, tmuxCmdOn,
@@ -10222,14 +10222,24 @@ main showMenubar macTitlebar wid ctx = mdo
     -- itself from the refs ('setActiveTerminalNotifier' /
     -- 'setSplitActiveNotifier' replay the current state at registration).
     gatePb <- getPostBuild
-    -- …and per OS window, for focus decisions ('isActiveTerminal'): the
-    -- global record is last-writer-wins across windows (a phone dropping the
-    -- tab it just gave away overwrote the Mac's arriving terminal).
-    let activeTermPubE = leftmost [updated activeTermD, tag (current activeTermD) gatePb]
-    performEvent_ $ ffor activeTermPubE $ \mb -> liftIO $ do
-        let WindowId me = wid
-        setWindowActiveTerminal me mb
-        setActiveTerminal mb
+    -- The process-wide gates follow the KEY window only ('windowKeyD'): the
+    -- one the native menus, C-b chords and ⌘D act on.  Every window used to
+    -- publish, so the last to change tab won — a phone dropping a tab it had
+    -- just given away left the Mac's Tmux menu greyed out (or aimed at the
+    -- wrong terminal) though the Mac showed one.  A window publishes while it
+    -- is key, and republishes its current state the moment it BECOMES key
+    -- (promptly: in that same frame its own state may change too).
+    let keyPub :: forall a . Dynamic t a -> Event t a
+        keyPub d = leftmost
+          [ tagPromptlyDyn d (ffilter id (updated windowKeyD))
+          , gate (current windowKeyD) (updated d)
+          , gate (current windowKeyD) (tag (current d) gatePb) ]
+    performEvent_ $ liftIO . setActiveTerminal <$> keyPub activeTermD
+    -- …and every window, per OS window, for focus decisions
+    -- ('isActiveTerminal'): a terminal arriving in a window that is not key
+    -- (yet) must still be able to take that window's keyboard.
+    performEvent_ $ ffor (leftmost [updated activeTermD, tag (current activeTermD) gatePb]) $
+      \mb -> liftIO $ let WindowId me = wid in setWindowActiveTerminal me mb
     -- …and whether the active tab, though not a terminal, can CONVERT to a
     -- tmux pane (⌘D): any editor/git-log tab qualifies — the conversion
     -- pipeline ensures the backing pane on demand, so no registry race here.
@@ -10252,8 +10262,7 @@ main showMenubar macTitlebar wid ctx = mdo
                   PaneView vk -> Just vk
                   _           -> Nothing
             _ -> Nothing) <$> visibleTabsD <*> ide
-    performEvent_ $ liftIO . setActiveConvertible
-        <$> leftmost [updated activeConvD, tag (current activeConvD) gatePb]
+    performEvent_ $ liftIO . setActiveConvertible <$> keyPub activeConvD
     -- ⌘D override: while the active leksah window's FOCUSED pane is a native
     -- VIEW, ⌘D opens a terminal in the view's directory as a new native
     -- sibling pane (creating + binding a session when the window has none —
@@ -10280,7 +10289,7 @@ main showMenubar macTitlebar wid ctx = mdo
                   _             -> Nothing
                 return (Left (n, lwSession lw, dir)))
         <$> ide <*> activePaneD
-    performEvent_ $ ffor (leftmost [updated viewSplitD, tag (current viewSplitD) gatePb])
+    performEvent_ $ ffor (keyPub viewSplitD)
         $ \mb -> liftIO $ do
       -- ⌘D / C-b % on a tmux pane target the FOCUSED pane's window.
       setActiveSplitWindow (mb >>= either (const Nothing) Just)
@@ -10408,7 +10417,7 @@ main showMenubar macTitlebar wid ctx = mdo
             let offset = if pc >= 2 then pc else 0
             in if pc >= 2 && n <= pc
                  then do
-                   ok <- selectSplitActiveTerminal n
+                   ok <- selectSplitActiveTerminal mbT n
                    unless ok $ mapM_ (\tid ->
                        tmuxCmd ["select-pane", "-t", T.unpack tid <> ":." <> show (n - 1)]) mbT
                  else case drop (n - offset) buttons of
@@ -10872,9 +10881,10 @@ main showMenubar macTitlebar wid ctx = mdo
         samePane (PaneView a) (PaneView b) = a == b
         samePane (PaneTmux a) (PaneTmux b) = a == b
         samePane _            _            = False
-    performEvent_ $ ffor (attachWith (\(ww, i) req -> (ww, i, req))
-                            (current (zipDyn myWinD ide)) splitOpenReqE) $
-      \(ww, i, (target, vertical)) ->
+    performEvent_ $ ffor (attachWith (\((ww, i), mTerm) req -> (ww, i, mTerm, req))
+                            ((,) <$> current (zipDyn myWinD ide) <*> current activeTermD)
+                            splitOpenReqE) $
+      \(ww, i, mTerm, (target, vertical)) ->
       liftIO . void . forkIO $ do
         let horiz     = not vertical
             -- Plain opens: terminal/Claude items mint a NEW tmux session per
@@ -10905,7 +10915,6 @@ main showMenubar macTitlebar wid ctx = mdo
             placeClaude activePid ccmd = do
               (d, key, line') <- claudeCommandLine ccmd
               placeShell activePid d (Just line') (Just key)
-        mTerm <- getActiveTerminal
         -- ⌥-split dispatch, against the active LEKSAH WINDOW's focused pane:
         --   * a file / git log becomes a native VIEW pane beside it;
         --   * a terminal/claude beside a tmux pane is a tmux split-window of

@@ -160,16 +160,18 @@ pendingFocusKeys = unsafePerformIO (newIORef M.empty)
 -- replaced the ⌘D pane overlays — an editor converts to a PaneView now, no
 -- tmux twin needed.)
 
+-- The terminal on screen in the KEY OS window (Main publishes only from the
+-- key window, and again when another window becomes key): the target of the
+-- native menus and C-b chords.
 {-# NOINLINE activeRef #-}
 activeRef :: IORef (Maybe Text)
 activeRef = unsafePerformIO (newIORef Nothing)
 
 -- The terminal on screen in EACH OS window (its @wide0@ tab), by window
--- number.  'activeRef' is one process-wide value — fine for the native menus,
--- which only the Mac's own windows drive — but a focus decision must ask about
--- the widget's OWN window: when a tab moves from the phone to the Mac, the
--- Mac publishes the arriving terminal and then the phone, left showing
--- Welcome, publishes Nothing, so a global check refused the Mac's focus.
+-- number.  'activeRef' is the KEY window's (Main publishes only from it):
+-- right for the native menus and C-b chords, which act on the key window,
+-- but a focus decision must ask about the widget's OWN window — a terminal
+-- moved into a window that is not key must still take its keyboard.
 {-# NOINLINE activeByWindowRef #-}
 activeByWindowRef :: IORef (M.Map Int (Maybe Text))
 activeByWindowRef = unsafePerformIO (newIORef M.empty)
@@ -347,13 +349,13 @@ focusTerminalPaneAfterMove lw w = do
     still <- atomicModifyIORef' pendingFocusKeys $ \m -> (M.delete n m, M.member n m)
     when still $ lookupKeyed focusRegistry n >>= mapM_ (\act -> act `catch` \(_ :: SomeException) -> return ())
 
--- | Select the active terminal's Nth split (1-based, layout order) through
--- its registered selector.  'False' = the active terminal has none (classic
--- PTY tab, or no terminal active) and the caller should fall back to tmux's
--- own pane indexes.
-selectSplitActiveTerminal :: Int -> IO Bool
-selectSplitActiveTerminal n = do
-  mActive <- readIORef activeRef
+-- | Select terminal @mActive@'s Nth split (1-based, layout order) through
+-- its registered selector — the terminal the ⌘N came from, i.e. the one its
+-- OWN window shows (the key window's, 'activeRef', may be another window's).
+-- 'False' = it has none (classic PTY tab, or no terminal) and the caller
+-- should fall back to tmux's own pane indexes.
+selectSplitActiveTerminal :: Maybe Text -> Int -> IO Bool
+selectSplitActiveTerminal mActive n = do
   reg <- readIORef splitRegistry
   case fmap snd . (`M.lookup` reg) =<< mActive of
     Just sel -> do
@@ -386,9 +388,10 @@ isActiveTerminal w n = (== Just (Just n)) . M.lookup w <$> readIORef activeByWin
 setWindowActiveTerminal :: Int -> Maybe Text -> IO ()
 setWindowActiveTerminal w mb = atomicModifyIORef' activeByWindowRef $ \m -> (M.insert w mb m, ())
 
--- | The session id of the terminal currently on screen ('Nothing' if the
--- visible tab isn't a terminal) — the read side of 'setActiveTerminal', used by
--- the split-open pipeline to find the pane to split.
+-- | The session id of the terminal on screen in the KEY window ('Nothing' if
+-- its visible tab isn't a terminal) — the read side of 'setActiveTerminal',
+-- used by the browser-hosted keymap's gate, which then dispatches through
+-- the same key-window commands as the native menu.
 getActiveTerminal :: IO (Maybe Text)
 getActiveTerminal = readIORef activeRef
 
