@@ -8277,7 +8277,7 @@ main showMenubar macTitlebar wid ctx = mdo
           tabShortcutBadge area k
           elDynAttr "span"
               ((\mb -> "class" =: maybe "" (const "leksah-shortcut-badge") mb) <$> badgeD) $ do
-              dynText ((\mb -> maybe "" (\n -> "\8984" <> T.pack (show n)) mb) <$> badgeD)
+              dynText =<< holdUniqDyn ((\mb -> maybe "" (\n -> "\8984" <> T.pack (show n)) mb) <$> badgeD)
               -- Hidden flip suffix (⌘`, or ⌃` browser-hosted), revealed by
               -- hintsJs when this button is the flip target — so a numbered
               -- tab reads "⌘N ⌘`" as one hint.
@@ -8411,7 +8411,7 @@ main showMenubar macTitlebar wid ctx = mdo
                       void $ elDynAttr' "img"
                           ((\src -> "class" =: "tab-icon term-alert-icon" <> "src" =: src) <$> iconD)
                           (pure ())
-                      dynText labelD
+                      dynText =<< holdUniqDyn labelD
                     True -> void $ simpleList paneIconsD' $ \pD ->
                       elDynAttr "img"
                         ((\(src, lbl, drag) -> "class" =: "tab-icon tab-pane-icon term-alert-icon"
@@ -9247,7 +9247,10 @@ main showMenubar macTitlebar wid ctx = mdo
           elDynAttr "span" (flipIconAttr <$> winCountD
                               <*> ((,,) <$> leksahWindowsD' <*> allTreeD <*> webWindowsD) <*> fiD) (pure ())
           elDynAttr "img" (flipTypeIconAttr <$> leksahWindowsD' <*> allTreeD <*> fiD) (pure ())
-          dynText $ flipItemLabel <$> leksahWindowsD' <*> terminalNamesD <*> allTreeD <*> fiD
+          -- (unchanged labels are not re-sent: the inputs change on every
+          -- poll, and every window — a phone's too — would get each one)
+          dynText =<< holdUniqDyn
+            (flipItemLabel <$> leksahWindowsD' <*> terminalNamesD <*> allTreeD <*> fiD)
     winCountD <- holdUniqDyn (M.size <$> webWindowsD)
     -- The flipper commits on the ⌘ keyup — which never arrives when the user
     -- leaves the app mid-flip (⌘` then, still holding ⌘, Tab to another app):

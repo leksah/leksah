@@ -14,7 +14,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Map (Map)
 import qualified Data.Map as M (findWithDefault, toList)
 import Data.Text (Text)
-import qualified Data.Text as T (intercalate, pack)
+import qualified Data.Text as T (intercalate, null, pack)
 import System.FilePath (takeFileName, dropTrailingPathSeparator)
 
 import Clay
@@ -25,7 +25,7 @@ import qualified Clay (display)
 
 import Reflex
        (holdUniqDyn, holdDyn, never, Dynamic, Event, current, updated, tag,
-        leftmost, ffor)
+        leftmost, ffor, delay, ffilter, foldDyn)
 import Reflex.Dom.Core
        (divClass, dynText, dyn_, getPostBuild,
         newTriggerEvent, domEvent, EventName(Click), elClass', elClass,
@@ -111,7 +111,21 @@ statusbarWidget ctx remoteActD = divClass "statusbar" $ do
   countsD <- holdUniqDyn (counts <$> cWs ctx <*> cProblems ctx)
   countsSection countsD
   (divClass "sb-section sb-state"   . dynText) =<< holdUniqDyn (stateLabel <$> cRunState ctx)
-  (divClass "sb-section sb-remote"  . dynText) =<< holdUniqDyn (remoteActivity <$> remoteActD)
+  -- Remote activity shows only once it has lasted a second: the remote-agents
+  -- poll's ssh, every few seconds, would otherwise flash it on and off for
+  -- good — and every change is a DOM update sent to every window, a phone's
+  -- among them (its radio).  It goes as soon as the link is quiet, and while
+  -- shown it follows the counts at once.
+  actD <- holdUniqDyn (remoteActivity <$> remoteActD)
+  lateE <- delay 1 (ffilter (not . T.null) (updated actD))
+  shownD <- holdUniqDyn =<< foldDyn
+    (\e shown -> case e of
+        Left t   | T.null t || not (T.null shown) -> t
+                 | otherwise                      -> shown
+        Right t  -> t)
+    ""
+    (leftmost [Left <$> updated actD, Right <$> tag (current actD) lateE])
+  divClass "sb-section sb-remote" (dynText shownD)
   return never
   where
     -- Counts are scoped to the active project: only its build and lsp

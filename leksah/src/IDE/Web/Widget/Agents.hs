@@ -177,8 +177,8 @@ agentsWidget ctx mruNamesD = do
         -- The count: in words, or — when the row has no room for them
         -- ('agentLinksJs' decides, as the pane and its chips resize) — as
         -- the number and the agents' robot.  Never on two lines.
-        let totalD = length . flatten <$> forestD
-            words' = \case
+        totalD <- holdUniqDyn (length . flatten <$> forestD)
+        let words' = \case
               0 -> "No agents running"
               1 -> "1 agent"
               n -> T.pack (show n) <> " agents"
@@ -189,9 +189,9 @@ agentsWidget ctx mruNamesD = do
             elAttr "img" ("class" =: "tree-icon agents-head-icon" <> "src" =: "/pics/tree-claude.svg"
                           <> "alt" =: "agents") blank
         chipEs <- forM chips $ \(st, glyph, word, colour) -> do
-          let countD = ffor forestD $ \f ->
+          countD <- holdUniqDyn . ffor forestD $ \f ->
                 length [ () | n <- flatten f, inState st n ]
-              attrs c cur = "class" =: ("agents-chip" <> if cur == Just st
+          let attrs c cur = "class" =: ("agents-chip" <> if cur == Just st
                                                           then " agents-chip-on" else "")
                          <> "title" =: ("Show only the agents that are " <> word
                                         <> " (click again for all)")

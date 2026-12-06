@@ -54,8 +54,9 @@ import Reflex
         holdDyn, holdUniqDyn, leftmost, never, newTriggerEvent, sample,
         tickLossyFromPostBuildTime, _tickInfo_lastUTC,
         switchHold, tag, tagPromptlyDyn, updated)
+import qualified Reflex.Dom.Core as RD (dynText)
 import Reflex.Dom.Core
-       (Key(Enter, Escape), blank, def, divClass, domEvent, dyn, dyn_, dynText,
+       (Key(Enter, Escape), blank, def, divClass, domEvent, dyn, dyn_,
         elAttr, elAttr', elClass, elDynAttr, elDynAttr', elDynHtmlAttr',
         elementConfig_initialAttributes, inputElement,
         inputElementConfig_elementConfig, inputElementConfig_initialValue,
@@ -96,6 +97,12 @@ data CardActions = CardActions
                                              --   approve (True) or deny
   }
 
+-- | 'RD.dynText' that leaves the text alone when it has not changed: a card
+-- whose agent changed in one field would otherwise set every one of its
+-- labels again, in every window (a phone's included).
+dynText :: MonadWidget t m => Dynamic t T.Text -> m ()
+dynText d = RD.dynText =<< holdUniqDyn d
+
 -- | One card.  @fullD@: this card must be shown in full (the user's ⋯ opens
 -- any other).  @startOpen@: how a card the user has not touched starts.
 -- Everything a card does, it does through 'CardActions': clicking it brings
@@ -103,7 +110,16 @@ data CardActions = CardActions
 agentCard
   :: forall t m . MonadWidget t m
   => CardActions -> Dynamic t Bool -> Bool -> Dynamic t AgentNode -> m ()
-agentCard acts mustD startOpen nD = mdo
+-- The pane's poll hands every card a fresh node each time, changed or not:
+-- only a real change goes on, or every label of every card is set again (to
+-- the same text) in every window — a phone's included — and the worktree and
+-- done lines rebuilt.
+agentCard acts mustD startOpen nD0 = holdUniqDyn nD0 >>= agentCard' acts mustD startOpen
+
+agentCard'
+  :: forall t m . MonadWidget t m
+  => CardActions -> Dynamic t Bool -> Bool -> Dynamic t AgentNode -> m ()
+agentCard' acts mustD startOpen nD = mdo
   tz <- liftIO getCurrentTimeZone
   -- The time now, to the half minute: a usage report says when its
   -- rate-limit windows reset and its prompt cache expires, and an idle
