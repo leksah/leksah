@@ -129,8 +129,8 @@ phone must be on the same network as the computer.
 
 The phone gets its own leksah window, like a second window on the Mac. Tap
 an agent's card, or pick a terminal in the flipper, and that terminal moves
-to the phone; pick it on the Mac and it moves back. A terminal is on one
-screen at a time, sized for that screen.
+to the phone; pick it on the Mac and it moves back, with the Mac's keyboard
+in it. A terminal is on one screen at a time, sized for that screen.
 
 The phone's window becomes the key window (the one ⌘-keys, menus and "bring
 here" act on) only when you touch it, not when it connects. When it goes,
@@ -143,11 +143,27 @@ key goes back to the Mac window you were using before.
 - **leksah restarting, the Mac asleep, the network gone:** a banner says
   "Reconnecting to leksah…", and the page reloads when leksah answers again.
   leksah, for its part, gives up on a phone that stops answering its pings
-  for 20 seconds, rather than wait for it.
+  rather than wait for it: after 20 seconds while leksah is sending it
+  something, 40 seconds while the connection is idle.
 
 While a terminal is on screen, a key bar at the bottom has the keys a phone
 keyboard lacks: show/hide the keyboard, Esc, Tab, a sticky Ctrl (it applies
-to the next key), arrows that repeat while held, and Enter.
+to the next key), arrows that repeat while held, and Enter. On iOS the
+keyboard has no form bar (the ↑ ↓ ✓ strip web pages get), so the key bar
+sits right on top of it.
+
+The connection is kept light for the battery:
+- **Idle:** leksah pings an idle phone every 12 seconds rather than every 3,
+  and the page checks the connection only when you touch it or after 20
+  quiet seconds. An idle phone exchanges a little over a kilobyte a minute.
+- **Busy terminals:** output to the phone is drawn at most five times a
+  second, except for 2 seconds after each key you type there, so typing
+  still echoes at once.
+- **Typing:** each key goes to the terminal in a plain HTTPS request that
+  the page doesn't wait on. The page checks leksah's shortcuts itself, so
+  ordinary keys cost no extra round trip.
+- **Labels:** tab names, badges and counts are sent to the phone only when
+  they change.
 
 Pinch the Workspace or tmux tree to zoom it; each tree keeps its own size,
 remembered on the phone. On a touch-only screen the trees start at 120%, so

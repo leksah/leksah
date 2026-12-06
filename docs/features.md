@@ -10,6 +10,7 @@ The UI is one reflex-dom program with interchangeable shells:
 | `leksah-warp` | Serves the same UI over HTTP to any browser |
 | `leksah-classic` | The original Gtk front end — GPLv2, built from its own project in `leksah-classic/` |
 | (GHC JS backend) | The same UI compiled to JavaScript — the [in-browser demo](https://leksah.github.io/try/) |
+| iOS / Android apps | Remote clients in `mobile/`: a phone shows the Leksah running on your computer as one more window ([below](#phones-experimental)) |
 
 ## Editors
 
@@ -56,7 +57,10 @@ default preference) Leksah attaches as a tmux control-mode client, so
 terminals are persistent — restart Leksah and your shells, scrollback and
 running processes are still there. Terminals are searchable (same find bar
 as everything else) and file references in output (`src/Foo.hs:12`,
-git-diff headers, etc.) are clickable links with hover tooltips.
+git-diff headers, etc.) are clickable links with hover tooltips. In a pane
+running Claude Code's fullscreen UI the find bar searches the whole
+transcript: it drives Claude Code's own search, so the matches stay on its
+text as it redraws.
 
 **Inline images** work in terminal panes in all three protocols: SIXEL, the
 iTerm2 protocol (`imgcat`) and the **kitty graphics protocol** (`chafa -f
@@ -216,4 +220,42 @@ exited stays listed, dimmed, for a day, and can be resumed the same way.
 session. A new window starts with a terminal (in the active project) and
 with the side and bottom panes set the way the window it came from has
 them. Tabs can live in any window, and the tab flipper (ctrl+tab) switches
-between recently used tabs across all of them.
+between recently used tabs across all of them. Click an item in the flipper
+to bring its tab into the window you are in; the keyboard goes with it.
+
+The menus, C-b chords and ⌘-keys act on the **key window** — the one you
+last clicked or typed in — and on the terminal that window shows.
+
+## Phones *(experimental)*
+
+The apps in `mobile/` (iOS and Android; you build them yourself — see
+`mobile/README.md`) open the Leksah running on your computer. Nothing of the
+IDE runs on the phone: builds, terminals, language servers and agents stay on
+the computer.
+
+Turn remote access on with `leksah-cmd remote enable` (it adds an HTTPS
+listener on Leksah's port + 1000, gated by a token, with a self-signed
+certificate), then **Workspace ▸ Pair a Phone…** shows a QR code to scan.
+The code holds a one-time pairing code, not the token, and the app pins the
+certificate, so the connection is safe on a network you don't trust.
+
+The phone is **one more Leksah window**. Tap an agent's card or pick a
+terminal in the flipper and that terminal moves to the phone, resized for
+it; pick it on the Mac and it moves back, ready to type in. The phone's
+window shows in the Mac's flipper as a phone, and as an outline while the
+phone is away. It becomes the key window only when you touch it, so a phone
+waking in a pocket doesn't take the Mac's menus away.
+
+On the phone Leksah uses its narrow layout — one pane at a time, the pane
+flipper and a ☰ menu — with its own Welcome page. A key bar above the
+keyboard has what a phone keyboard lacks: Esc, Tab, a sticky Ctrl, arrows
+that repeat while held, Enter, and a button to show or hide the keyboard.
+Tapping a file path in a terminal opens the file; pinch the Workspace or
+tmux tree to zoom it.
+
+Switching apps or locking the phone hangs up; Leksah keeps the phone's
+window, terminals and all, for 10 minutes, and the app reconnects to it.
+The connection is kept light for the battery: an idle phone exchanges a little
+over a kilobyte a minute, a busy terminal is redrawn on the phone at most five
+times a second unless you are typing in it, and keystrokes go to the
+terminal without the page waiting on an answer.
