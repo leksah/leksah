@@ -12,7 +12,11 @@
 #                      token is then in the app bundle: keep such builds to
 #                      your own devices)
 # DEVICE               a device name or identifier from `xcrun devicectl list
-#                      devices` (default: the only connected iPhone/iPad)
+#                      devices`; also LEKSAH_IOS_DEVICE.  Default: the one
+#                      iPhone/iPad devicectl is connected to (by cable, or a
+#                      network link already up), else the one paired device
+#                      in reach, else the one last installed to
+#                      (build/last-device) if it is in reach.
 #
 # Needs Xcode (the system one) and nix (for xcodegen).  The build runs with a
 # clean environment: a nix shell's DEVELOPER_DIR/SDKROOT would point xcodebuild
@@ -29,7 +33,9 @@ clean() {
     DEVELOPER_DIR="$developer_dir" "$@"
 }
 
-nix shell nixpkgs#xcodegen -c xcodegen generate --quiet
+# --use-cache: regenerate only when project.yml (or the source tree's shape)
+# changed, so an unchanged project keeps Xcode's incremental build state.
+nix shell nixpkgs#xcodegen -c xcodegen generate --quiet --use-cache
 
 clean xcodebuild -project Leksah.xcodeproj -scheme Leksah -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath build \
@@ -45,19 +51,33 @@ app="$(pwd)/build/Build/Products/Release-iphoneos/Leksah.app"
 echo "built $app"
 
 if [ "${1:-}" = "--install" ]; then
-  device="${2:-}"
+  device="${2:-${LEKSAH_IOS_DEVICE:-}}"
   if [ -z "$device" ]; then
-    # The one reachable iPhone or iPad: by cable ("connected") or over the
-    # network ("available (paired)").  (A physical device's identifier is
-    # 8-16 hex digits; simulators' are UUIDs.)
-    device=$(clean xcrun devicectl list devices 2>/dev/null \
-      | grep -E ' connected |available \(paired\)' | grep -E 'iPhone|iPad' \
-      | grep -oE '\b[0-9A-F]{8}-[0-9A-F]{16}\b' || true)
-    [ "$(echo "$device" | grep -c .)" = 1 ] || {
-      echo "connect one iPhone or iPad, or name it: ./build.sh --install DEVICE" >&2
+    # Physical iPhones and iPads only (a physical device's identifier is
+    # 8-16 hex digits; simulators' are UUIDs).  Other paired devices nearby
+    # (someone else's phone, an iPad) show as "available (paired)", so one
+    # already "connected" (a cable, or a network link already up) wins, then
+    # a single paired one in reach, then the last one installed to.
+    devices=$(clean xcrun devicectl list devices 2>/dev/null | grep -E 'iPhone|iPad' || true)
+    ids() { grep -oE '\b[0-9A-F]{8}-[0-9A-F]{16}\b' || true; }
+    connected=$(echo "$devices" | grep ' connected ' | ids)
+    reachable=$(echo "$devices" | grep -E ' connected |available \(paired\)' | ids)
+    last=$(cat build/last-device 2>/dev/null || true)
+    if [ "$(echo "$connected" | grep -c .)" = 1 ]; then device="$connected"
+    elif [ "$(echo "$reachable" | grep -c .)" = 1 ]; then device="$reachable"
+    elif [ -n "$last" ] && echo "$reachable" | grep -qx "$last"; then device="$last"
+    else
+      echo "Which device?  ./build.sh --install DEVICE (or set LEKSAH_IOS_DEVICE), one of:" >&2
+      echo "$devices" | grep -E ' connected |available \(paired\)' \
+        | sed -E 's/  +.*//; s/^/  /' >&2
       exit 1
-    }
+    fi
   fi
-  clean xcrun devicectl device install app --device "$device" "$app"
-  clean xcrun devicectl device process launch --device "$device" "$bundle_id" || true
+  # A device reached over the network sometimes drops the first connection
+  # ("disconnected immediately after connecting"): try once more.
+  clean xcrun devicectl device install app --device "$device" "$app" \
+    || { sleep 2; clean xcrun devicectl device install app --device "$device" "$app"; }
+  echo "$device" > build/last-device
+  clean xcrun devicectl device process launch --terminate-existing \
+    --device "$device" "$bundle_id" || true
 fi

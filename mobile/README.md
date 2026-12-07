@@ -198,15 +198,27 @@ Optional variables:
 - **`LEKSAH_PAIRING_URL`:** builds a pairing URL into the app, so it connects
   without asking. The token is then inside the app bundle, and in `build/` on
   the Mac. Pairing with Paste is better; keep such builds to your own devices.
-- **`DEVICE`:** the device to install on, when more than one is connected.
-  Give it after `--install`, as a name or an identifier from
+- **`DEVICE`:** the device to install on. Give it after `--install`, or in
+  `LEKSAH_IOS_DEVICE`, as a name or an identifier from
   `xcrun devicectl list devices`.
 
-`--install` finds the one iPhone or iPad that is connected by cable or paired
-over the network.
+Without one, `--install` picks the iPhone or iPad to use:
+- **Connected:** the one devicectl is connected to, by cable or by a network
+  link that is already up.
+- **In reach:** else the one paired device in reach. Other people's phones
+  and your iPad count too, if they are nearby.
+- **Last used:** else the one it last installed to, if that is in reach.
 
-`build.sh` generates `Leksah.xcodeproj` from `project.yml`. The project is not
-committed. You can open it in Xcode after a build.
+If none of those settles it, it lists the candidates. A network install that
+drops at once ("disconnected immediately after connecting") is tried once
+more. The app is relaunched after installing, even if it was running.
+
+`build.sh` generates `Leksah.xcodeproj` from `project.yml`, only when
+`project.yml` or the files under `Leksah/` have changed. Regenerating
+needlessly made Xcode recheck the whole project. A build with nothing
+changed takes about 1.5 seconds, and one Swift file changed about 3. The
+project is not committed. You can open it in Xcode after a build. For a
+clean build, delete `build/` and `Leksah.xcodeproj` first.
 
 ## Android
 
