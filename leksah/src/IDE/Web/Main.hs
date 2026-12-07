@@ -2369,7 +2369,8 @@ jsMain showMenubar macTitlebar mbWid app = do
   -- The window is built and its frame loop running: log what that cost a
   -- browser page on the wire ("IDE.Web.WarpJSaddle"; nothing for the native
   -- windows, which don't use the websocket).
-  notePageBuilt
+  notePageBuilt ("window " <> T.pack (show (case wid of WindowId n -> n))
+                 <> (if remote then " (remote)" else ""))
 #endif
   liftIO $ threadDelay 1000000000
 

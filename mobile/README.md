@@ -21,9 +21,16 @@ leksah-cmd remote enable
 leksah-cmd restart
 ```
 
-`enable` writes two things to `~/.leksah-0.17/`, readable by you only:
-- a random token, in `remote-access-token`;
-- a self-signed certificate and its key, in `remote-tls/`.
+`enable` makes two secrets and a certificate:
+- **a random token** and **the certificate's private key:** on macOS in the
+  login Keychain (service `org.leksah.remote-access`), elsewhere in
+  `~/.leksah-0.17/`, readable by you only. They go into the Keychain through
+  `security`'s stdin, so they never appear on a command line, and the key is
+  never written to disk. Files from an older leksah are moved into the
+  Keychain the first time they are read.
+- **a self-signed certificate,** in `~/.leksah-0.17/remote-tls/cert.pem`.
+- **`~/.leksah-0.17/remote-access-on`:** an empty file that says remote access
+  is on. leksah checks it on every request.
 
 It then prints pairing URLs such as:
 
@@ -50,14 +57,25 @@ The certificate is pinned:
   about the certificate, so use the apps.
 
 Other commands:
-- **`leksah-cmd remote url`:** prints the URLs again.
-- **`leksah-cmd remote status`:** says whether remote access is on.
-- **`leksah-cmd remote disable`:** deletes the token. Remote clients are
-  refused at once, and after a restart the HTTPS port closes.
-- **`leksah-cmd remote reset`:** makes a new token and certificate. Every
-  paired phone is turned away until it pairs again. Restart leksah too: a
-  running leksah serves the certificate it started with, and its QR code
-  names that one until it restarts.
+- **`leksah-cmd remote url`:** prints the URLs again. They carry the shared
+  token, which any number of devices can use.
+- **`leksah-cmd remote status`:** says whether remote access is on, and how
+  many phones are paired with a code.
+- **`leksah-cmd remote devices`:** lists the phones paired with a code: an
+  id, when, what kind of device, and from which address.
+- **`leksah-cmd remote revoke ID`:** turns that one phone away. Its requests
+  are refused at once, and a running leksah closes its open connections.
+  The other phones carry on.
+- **`leksah-cmd remote stats`:** what each connected page is costing:
+  round trips by the code that made them and how long they took, blocking
+  requests, ping times (see "The connection is kept light" below).
+- **`leksah-cmd remote disable`:** deletes the token and forgets the paired
+  phones. Remote clients are refused at once, and after a restart the HTTPS
+  port closes.
+- **`leksah-cmd remote reset`:** makes a new token and certificate, and
+  forgets the paired phones. Every phone is turned away until it pairs
+  again. Restart leksah too: a running leksah serves the certificate it
+  started with, and its QR code names that one until it restarts.
 
 The loopback port has its own checks. Being on the same machine is not enough,
 because a web page open in a local browser can make the browser send requests
@@ -78,7 +96,11 @@ The QR code doesn't hold leksah's key. It holds a **one-time pairing code**:
 - **Trading it:** the app sends the code to
   `https://HOST:4367/leksah-pair`, over a connection pinned to the
   certificate fingerprint that is also in the QR code. leksah answers with
-  the remote-access token, and the app keeps the token in the Keychain.
+  a token made for this phone alone, and the app keeps it in the Keychain.
+  leksah keeps only the token's SHA-256, in `~/.leksah-0.17/remote-devices`,
+  so `leksah-cmd remote revoke` can turn this phone away and no other. (A
+  phone paired before leksah gave each its own token keeps working with the
+  shared one; pair it again to give it its own.)
 - **Once only:** a code works once. It stops working when the dialog closes,
   after two minutes at most. A photo of the code, or a copy kept by another
   app, is useless after that.
@@ -100,6 +122,8 @@ terminals included. So the dialog is careful too:
   and its text isn't shown.
 - **Revoked on close:** closing the dialog, or the window it is in, revokes
   the code, used or not.
+- **If a phone is lost:** `leksah-cmd remote devices`, then
+  `leksah-cmd remote revoke ID`.
 - **If the key leaks:** `leksah-cmd remote reset` makes a new key and unpairs
   every phone.
 

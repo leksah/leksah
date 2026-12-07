@@ -32,6 +32,8 @@ module IDE.Web.WarpJSaddle
   ( jsaddleOrWatched
   , indexHtml
   , notePageBuilt
+  , pageStatsReport
+  , dropDeviceConnections
   ) where
 
 
@@ -44,8 +46,10 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (decode, encode)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
+import Data.Either (isRight)
 import Data.Foldable (toList)
-import Data.List (sortOn)
+import Data.List (sort, sortOn)
+import Data.Maybe (fromMaybe)
 import Data.Ord (Down(..))
 import qualified Data.ByteString.Lazy as LBS
 import Data.ByteString.Lazy (ByteString)
@@ -59,8 +63,8 @@ import Network.Wai (Application, Response)
 import qualified Network.Wai as W
 import Network.Wai.Handler.WebSockets (websocketsOr)
 import Network.WebSockets
-       (ConnectionOptions(..), Connection, DataMessage(..), ServerApp, acceptRequest,
-        receiveDataMessage, sendPing, sendTextData)
+       (ConnectionOptions(..), Connection, DataMessage(..), RequestHead(..), ServerApp,
+        acceptRequest, pendingRequest, receiveDataMessage, sendPing, sendTextData)
 import Control.Concurrent (ThreadId)
 import Data.IORef (IORef)
 import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
@@ -70,7 +74,7 @@ import System.IO.Unsafe (unsafePerformIO)
 
 import Language.Javascript.JSaddle (askJSM)
 import Language.Javascript.JSaddle.Run (runJavaScript)
-import Language.Javascript.JSaddle.Types (Batch, JSM, JSContextRef(..), Results)
+import Language.Javascript.JSaddle.Types (Batch(..), JSM, JSContextRef(..), Results(..))
 
 import IDE.Web.WindowScope (ConnectionGone(..), connectionClosed)
 import IDE.Web.InputSink (deliverInput)
@@ -88,6 +92,10 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
     resultThreads <- newIORef M.empty
     let wsApp :: ServerApp
         wsApp pending_conn = do
+            -- Which phone, if the remote gate said ("IDE.Web.RemoteAccess"):
+            -- its connections close when it is turned away.
+            let device = T.decodeUtf8With TE.lenientDecode <$>
+                  lookup "X-Leksah-Device" (requestHeaders (pendingRequest pending_conn))
             conn <- acceptRequest pending_conn
             initMsg <- receiveDataMessage conn
             case textOf initMsg of
@@ -120,7 +128,7 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                     building <- newIORef True
                     closed <- newEmptyMVar
                     _ <- forkIO $ do
-                        waitTillClosed conn lastSent
+                        waitTillClosed conn lastSent stats device
                         stillBuilding <- readIORef building
                         if stillBuilding then throwTo me ConnectionGone else return ()
                         -- Forget the connection everywhere it was keyed.  The
@@ -157,7 +165,9 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                                   mapM_ (\st -> countIn (psReplies st) (LBS.length t)) mstats
                                   case decode t of
                                       Nothing -> error $ "jsaddle Results decode failed : " <> show t
-                                      Just r  -> processResult r
+                                      Just r  -> do
+                                          mapM_ (`noteResult` r) mstats
+                                          processResult r
                               _ -> error "jsaddle WebSocket unexpected binary data"
                 _ -> error "jsaddle WebSocket unexpected binary data"
 
@@ -183,23 +193,32 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
         -- applies to the time since it was last HEARD: a phone that died
         -- while idle is let go within about 'pongTimeout' + 3s of the frame
         -- that waits on it, as before.
-        waitTillClosed :: Connection -> IORef UTCTime -> IO ()
-        waitTillClosed conn lastSent = do
+        waitTillClosed :: Connection -> IORef UTCTime -> PageStats -> Maybe T.Text -> IO ()
+        waitTillClosed conn lastSent stats device = do
             gone <- newEmptyMVar
             heard <- newIORef =<< getCurrentTime
+            -- When the outstanding ping went, for its round trip ('notePong').
+            pinged0 <- newIORef Nothing
             let done = void (tryPutMVar gone ())
+            -- A phone turned away ('dropDeviceConnections') ends it as if gone.
+            key <- atomicModifyIORef' deviceConnsNext (\n -> (n + 1, n))
+            mapM_ (\d -> atomicModifyIORef' deviceConns (\m ->
+                      (M.insertWith M.union d (M.singleton key done) m, ()))) device
             r <- forkIO $ do
                 me <- myThreadId
-                atomicModifyIORef' pongClocks (\m -> (M.insert me heard m, ()))
+                atomicModifyIORef' pongClocks (\m -> (M.insert me (PongClock heard pinged0 stats) m, ()))
                 (ignore `handle` forever (void (receiveDataMessage conn) >> touch heard)) >> done
             t0 <- getCurrentTime
-            p <- forkIO $ (ignore `handle` ping heard (1 :: Int) t0) >> done
+            p <- forkIO $ (ignore `handle` ping heard pinged0 (1 :: Int) t0) >> done
             readMVar gone
+            mapM_ (\d -> atomicModifyIORef' deviceConns (\m ->
+                      (M.update (\ks -> let ks' = M.delete key ks in
+                                         if M.null ks' then Nothing else Just ks') d m, ()))) device
             atomicModifyIORef' pongClocks (\m -> (M.delete r m, ()))
             killThread r >> killThread p
           where
             touch heard = getCurrentTime >>= writeIORef heard
-            ping heard i pinged = do
+            ping heard pinged0 i pinged = do
                 threadDelay (3 * 1000 * 1000)
                 now <- getCurrentTime
                 quiet <- diffUTCTime now <$> readIORef heard
@@ -207,9 +226,12 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                 let limit = if active then pongTimeout else idlePongTimeout
                 if quiet > limit then return ()
                 else if active || diffUTCTime now pinged >= idlePingEvery then do
+                    -- (a ping still unanswered keeps its own time: the
+                    -- round trip is the oldest one's, not a later ping's)
+                    atomicModifyIORef' pinged0 (\m -> (Just (fromMaybe now m), ()))
                     sendPing conn (T.pack $ show i)
-                    ping heard (i + 1) now
-                else ping heard i pinged
+                    ping heard pinged0 (i + 1) now
+                else ping heard pinged0 i pinged
 
         ignore :: SomeException -> IO ()
         ignore e = case fromException e of
@@ -226,12 +248,19 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                         M.lookup syncKey <$> readIORef syncHandlers >>= \case
                             Nothing -> error "jsaddle missing sync message handler"
                             Just handler -> do
+                                mstats <- M.lookup syncKey <$> readIORef pageStats
+                                -- The page is blocked from sending this until
+                                -- it hears back: leksah's share of that wait.
+                                t0 <- getCurrentTime
+                                mapM_ (`noteResult` result) mstats
                                 nextBatch <- handler result
+                                t1 <- getCurrentTime
                                 let next = encode nextBatch
-                                M.lookup syncKey <$> readIORef pageStats >>= mapM_ (\st -> do
+                                mapM_ (\st -> do
                                     countIn (psSync st) (LBS.length next)
-                                    noteSyncCall st result
-                                    noteWaits st nextBatch)
+                                    site <- noteSyncCall st result
+                                    addTiming (psSyncT st) site (ms t0 t1)
+                                    noteWaits st nextBatch) mstats
                                 sendResponse $ W.responseLBS H.status200 [("Content-Type", "application/json")] next
             -- Terminal input posted straight from a page ("IDE.Web.InputSink").
             ("POST", ["leksah-input", tok]) -> do
@@ -305,7 +334,7 @@ idlePongTimeout = 40
 -- thread, and websockets' 'connectionOnPong' has no connection argument, so
 -- the thread is how 'notePong' finds the right clock.
 {-# NOINLINE pongClocks #-}
-pongClocks :: IORef (M.Map ThreadId (IORef UTCTime))
+pongClocks :: IORef (M.Map ThreadId PongClock)
 pongClocks = unsafePerformIO (newIORef M.empty)
 
 notePong :: IO ()
@@ -314,7 +343,38 @@ notePong = do
     mc <- M.lookup me <$> readIORef pongClocks
     case mc of
         Nothing -> return ()
-        Just c  -> getCurrentTime >>= writeIORef c
+        Just (PongClock c pinged st) -> do
+            now <- getCurrentTime
+            writeIORef c now
+            atomicModifyIORef' pinged (\t -> (Nothing, t)) >>= mapM_ (\t ->
+                atomicModifyIORef' (psPing st) (\xs -> (take pingSamples (ms t now : xs), ())))
+
+-- | The open page connections of each phone paired with a code (by its id,
+-- from the remote gate's header), each as the action that ends it.
+{-# NOINLINE deviceConns #-}
+deviceConns :: IORef (M.Map T.Text (M.Map Int (IO ())))
+deviceConns = unsafePerformIO (newIORef M.empty)
+
+{-# NOINLINE deviceConnsNext #-}
+deviceConnsNext :: IORef Int
+deviceConnsNext = unsafePerformIO (newIORef 0)
+
+-- | A phone has been turned away (@leksah-cmd remote revoke@): end its open
+-- connections now, as if it had gone (its window is retired the usual way).
+-- New requests from it are refused by the gate already.  How many there were.
+dropDeviceConnections :: T.Text -> IO Int
+dropDeviceConnections d = do
+    ends <- atomicModifyIORef' deviceConns (\m -> (M.delete d m, maybe [] M.elems (M.lookup d m)))
+    sequence_ ends
+    return (length ends)
+
+-- | How many ping round trips a connection keeps (the latest).
+pingSamples :: Int
+pingSamples = 200
+
+-- | A watched connection's clocks: when it was last heard, when its
+-- outstanding ping went, and its stats (for the ping's round trip).
+data PongClock = PongClock (IORef UTCTime) (IORef (Maybe UTCTime)) PageStats
 -- | What a page's build cost on the wire: how long it took, what went to the
 -- browser (jsaddle batches) and what came back (results; each one is a round
 -- trip the build may have waited on).  Logged once the build returns, so a
@@ -334,7 +394,24 @@ data PageStats = PageStats
     , psSyncCbs :: IORef (M.Map Int T.Text)  -- ^ each sync callback made, and where
     , psSyncBy  :: IORef (M.Map T.Text Int)  -- ^ blocking sync requests, by their callback's site
     , psBytesBy :: IORef (M.Map T.Text (Int, Int64))  -- ^ commands sent, by what they name: count, bytes
+    , psLabel   :: IORef T.Text         -- ^ which window ('notePageBuilt')
+    , psAsked   :: IORef (M.Map Int (UTCTime, T.Text))  -- ^ batches awaiting an answer: sent, site
+    , psWaitT   :: IORef (M.Map T.Text Timing)  -- ^ answered round trips, by site
+    , psSyncT   :: IORef (M.Map T.Text Timing)  -- ^ blocking sync requests, leksah's time, by site
+    , psPing    :: IORef [Double]       -- ^ ping round trips (ms), latest first
+    , psBatches :: IORef (M.Map Int T.Text)  -- ^ what each recent batch did, by number
     }
+
+-- | Times: how many, total and slowest (ms).
+data Timing = Timing !Int !Double !Double
+
+addTiming :: IORef (M.Map T.Text Timing) -> T.Text -> Double -> IO ()
+addTiming r site d = atomicModifyIORef' r $ \m ->
+    (capInsert "(other sites)" (\(Timing a b c) (Timing x y z) -> Timing (a + x) (b + y) (max c z))
+               site (Timing 1 d d) m, ())
+
+ms :: UTCTime -> UTCTime -> Double
+ms a b = 1000 * realToFrac (diffUTCTime b a)
 
 -- | The stats of each page still connected, by jsaddle context, so the
 -- page's second socket (its results) can count into them.
@@ -346,6 +423,8 @@ newPageStats :: IO PageStats
 newPageStats = PageStats <$> (getCurrentTime >>= newIORef) <*> newIORef (0, 0) <*> newIORef (0, 0)
                          <*> newIORef (0, 0) <*> newIORef M.empty <*> newIORef M.empty
                          <*> newIORef M.empty <*> newIORef M.empty
+                         <*> newIORef "page" <*> newIORef M.empty <*> newIORef M.empty
+                         <*> newIORef M.empty <*> newIORef [] <*> newIORef M.empty
 
 -- | If this batch asks the page a question, count it under its call site.
 --
@@ -358,11 +437,32 @@ newPageStats = PageStats <$> (getCurrentTime >>= newIORef) <*> newIORef (0, 0) <
 -- page left connected for hours it cost a second encode per batch and
 -- memory without end.  The maps are capped too ('capInsert'), for a busy
 -- first few minutes.
+--
+-- A batch that asks is also remembered by its number, with its site (past
+-- the detail window, unnamed), so its answer can be timed ('noteResult').
 noteWaits :: PageStats -> Batch -> IO ()
-noteWaits st b = do
+noteWaits st b@(Batch cmds _ n) = do
   now <- getCurrentTime
   start <- readIORef (psStart st)
-  when (diffUTCTime now start < detailWindow) $ noteWaitsDetail st b
+  site <- if diffUTCTime now start < detailWindow then noteWaitsDetail st b else return Nothing
+  when (any isRight cmds) $
+    atomicModifyIORef' (psAsked st) (\m ->
+      -- (answers that never came, from a page that went: dropped wholesale)
+      (M.insert n (now, fromMaybe "(site not recorded: after the first 10 minutes)" site)
+                (if M.size m > 1000 then M.empty else m), ()))
+
+-- | An answer from the page: if it is to a batch that asked, time the round
+-- trip under that batch's site.
+noteResult :: PageStats -> Results -> IO ()
+noteResult st = \case
+    BatchResults n _       -> answered n
+    Callback n _ _ _ _ _   -> answered n
+    _                      -> return ()
+  where
+    answered n = do
+      now <- getCurrentTime
+      atomicModifyIORef' (psAsked st) (\m -> (M.delete n m, M.lookup n m)) >>= mapM_ (\(t, site) ->
+        addTiming (psWaitT st) site (ms t now))
 
 -- | How long after the build the per-site and per-name detail is kept.
 detailWindow :: NominalDiffTime
@@ -378,17 +478,34 @@ capInsert other f k v m
 statKeys :: Int
 statKeys = 300
 
-noteWaitsDetail :: PageStats -> Batch -> IO ()
-noteWaitsDetail st b = case A.toJSON b of
+noteWaitsDetail :: PageStats -> Batch -> IO (Maybe T.Text)
+noteWaitsDetail st b@(Batch _ _ batchNo) = case A.toJSON b of
     A.Array top | (A.Array cmds : _) <- toList top -> do
         let cmdl = toList cmds
             (before, asks) = break isAsk cmdl
-        case asks of
-            [] -> return ()
-            (q : _) ->
-                let site = T.intercalate " > " (reverse (take 3 (reverse (concatMap names before))))
+            allNames = concatMap names cmdl
+            -- What the batch did, to name a blocking request that answers
+            -- it ('noteSyncCall'): its first and last few names, and whether
+            -- it opens a sync block (the page answers by blocking request
+            -- until the block ends).
+            label = (if any isSyncStart cmdl then "[sync block] " else "")
+                <> T.intercalate " > " (take 2 allNames)
+                <> (if length allNames > 4 then " … " else " > ")
+                <> T.intercalate " > " (drop (max 2 (length allNames - 2)) allNames)
+        atomicModifyIORef' (psBatches st) (\m ->
+            (M.insert batchNo label (if M.size m > 4000 then M.empty else m), ()))
+        prev <- M.lookup (batchNo - 1) <$> readIORef (psBatches st)
+        msite <- case asks of
+            [] -> return Nothing
+            (q : _) -> do
+                let here = reverse (take 3 (reverse (concatMap names before)))
+                    -- A question first in its batch has nothing before it
+                    -- to name it: name the batch before instead.
+                    site = (if null here then "(after: " <> maybe "?" id prev <> ")"
+                                         else T.intercalate " > " here)
                            <> " ? " <> askTag q
-                in atomicModifyIORef' (psWaits st) (\m -> (capInsert "(other sites)" (+) site 1 m, ()))
+                atomicModifyIORef' (psWaits st) (\m -> (capInsert "(other sites)" (+) site 1 m, ()))
+                return (Just site)
         let made = [ (n, T.intercalate " > " (reverse (take 3 (reverse (concatMap names pre))))
                          <> " [cb] " <> T.intercalate " > " (take 3 (concatMap names post)))
                    | (i, c) <- zip [0 :: Int ..] cmdl, Just n <- [syncCb c]
@@ -406,7 +523,8 @@ noteWaitsDetail st b = case A.toJSON b of
         atomicModifyIORef' (psBytesBy st) (\m ->
             ( M.foldrWithKey (capInsert "(other names)" (\(a, b') (c, d) -> (a + c, b' + d))) m tally
             , () ))
-    _ -> return ()
+        return msite
+    _ -> return Nothing
   where
     syncCb (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
                         , Just (A.String "NewSyncCallback") <- KM.lookup "tag" d
@@ -419,6 +537,9 @@ noteWaitsDetail st b = case A.toJSON b of
     cmdTag _ = "<?>"
     isAsk (A.Object o) = KM.member "Right" o
     isAsk _ = False
+    isSyncStart (A.Object o) | Just (A.Object d) <- KM.lookup "Left" o
+                             , Just (A.String "StartSyncBlock") <- KM.lookup "tag" d = True
+    isSyncStart _ = False
     askTag (A.Object o) | Just (A.Object d) <- KM.lookup "Right" o
                         , Just (A.String t) <- KM.lookup "tag" d = t
     askTag _ = "?"
@@ -437,7 +558,7 @@ noteWaitsDetail st b = case A.toJSON b of
 
 -- | A blocking sync request: count it under the site of the callback the
 -- page called (or its kind, if it is not a callback).
-noteSyncCall :: PageStats -> Results -> IO ()
+noteSyncCall :: PageStats -> Results -> IO T.Text
 noteSyncCall st r = do
     site <- case A.toJSON r of
         A.Object o | Just (A.String "Callback") <- KM.lookup "tag" o
@@ -445,50 +566,94 @@ noteSyncCall st r = do
                    , (_ : _ : A.Number n : _) <- toList c ->
             maybe ("callback " <> T.pack (show (round n :: Int)) <> " (made before this page's stats)") id
               . M.lookup (round n) <$> readIORef (psSyncCbs st)
+        -- The page answering a batch it ran inside a sync block: name the
+        -- batch it answers.
+        A.Object o | Just (A.String "BatchResults") <- KM.lookup "tag" o
+                   , Just (A.Array c) <- KM.lookup "contents" o
+                   , (A.Number n : _) <- toList c ->
+            maybe "BatchResults (for a batch not recorded)" ("BatchResults for: " <>)
+              . M.lookup (round n) <$> readIORef (psBatches st)
         A.Object o | Just (A.String t) <- KM.lookup "tag" o -> return ("not a callback: " <> t)
         _ -> return "?"
     atomicModifyIORef' (psSyncBy st) (\m -> (capInsert "(other sites)" (+) site 1 m, ()))
+    return site
 
 countIn :: IORef (Int, Int64) -> Int64 -> IO ()
 countIn r n = atomicModifyIORef' r (\(c, b) -> ((c + 1, b + n), ()))
 
 -- | Called by the page's entry point once its window is built (its frame
--- loop running): logs what the build cost, and starts counting afresh for
--- the rest of the connection (logged when it closes).
-notePageBuilt :: JSM ()
-notePageBuilt = do
+-- loop running), with which window it is: logs what the build cost, and
+-- starts counting afresh for the rest of the connection (logged when it
+-- closes, or asked for live: 'pageStatsReport').
+notePageBuilt :: T.Text -> JSM ()
+notePageBuilt label = do
     ctx <- contextId <$> askJSM
     liftIO $ do
         mst <- M.lookup (T.pack (show ctx)) <$> readIORef pageStats
         mapM_ (\st -> do
+                  writeIORef (psLabel st) label
                   logPageStats "built" st
                   getCurrentTime >>= writeIORef (psStart st)
                   mapM_ (\r -> writeIORef r (0, 0)) [psSent st, psReplies st, psSync st]
                   writeIORef (psWaits st) M.empty
                   writeIORef (psSyncBy st) M.empty
-                  writeIORef (psBytesBy st) M.empty)
+                  writeIORef (psBytesBy st) M.empty
+                  writeIORef (psWaitT st) M.empty
+                  writeIORef (psSyncT st) M.empty)
               mst
 
 logPageStats :: String -> PageStats -> IO ()
-logPageStats what st = do
+logPageStats what st = pageStatsLines what st >>= mapM_ (IO.hPutStrLn IO.stderr . ("LEK " <>))
+
+-- | Every connected page's stats since its build, for @leksah-cmd remote
+-- stats@: no need to reload a phone to see what its connection is costing.
+pageStatsReport :: IO [String]
+pageStatsReport = do
+    sts <- M.elems <$> readIORef pageStats
+    if null sts then return ["No pages connected over the websocket."]
+    else concat <$> mapM (\st -> (<> [""]) <$> pageStatsLines "so far" st) sts
+
+pageStatsLines :: String -> PageStats -> IO [String]
+pageStatsLines what st = do
     now <- getCurrentTime
+    label <- readIORef (psLabel st)
     (sc, sb) <- readIORef (psSent st)
     (rc, rb) <- readIORef (psReplies st)
     (yc, yb) <- readIORef (psSync st)
     waits <- readIORef (psWaits st)
+    waitT <- readIORef (psWaitT st)
     start <- readIORef (psStart st)
-    let ms = round (1000 * realToFrac (diffUTCTime now start) :: Double) :: Int
-    IO.hPutStrLn IO.stderr $ "LEK page over the websocket, " <> what <> ": " <> show ms <> " ms, "
-        <> show sc <> " batches (" <> show (sb `div` 1024) <> " KB) sent, "
-        <> show rc <> " results (" <> show (rb `div` 1024) <> " KB) back, "
-        <> show yc <> " blocking sync requests (" <> show (yb `div` 1024) <> " KB)"
-    mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   waited " <> show n <> "x at " <> T.unpack site)
-        (take 25 (sortOn (Down . snd) (M.toList waits)))
+    pings <- readIORef (psPing st)
+    let el = round (1000 * realToFrac (diffUTCTime now start) :: Double) :: Int
+        timed m site = case M.lookup site m of
+            Just (Timing n tot mx) -> " — " <> show (round tot :: Int) <> " ms in all"
+                <> (if n > 1 then ", slowest " <> show (round mx :: Int) <> " ms" else "")
+            Nothing -> ""
+        -- Sites with a count (the detail window), and any timed ones past it.
+        waitSites = M.unionWith max waits (M.map (\(Timing n _ _) -> n) waitT)
+        totalWait = sum [ t | Timing _ t _ <- M.elems waitT ]
     bytesBy <- readIORef (psBytesBy st)
-    mapM_ (\(nm, (c, b)) -> IO.hPutStrLn IO.stderr $ "LEK   sent " <> show (b `div` 1024) <> " KB in "
-                             <> show c <> " commands naming " <> T.unpack nm)
-        (take 120 (sortOn (Down . fst . snd) (M.toList bytesBy)))
     syncBy <- readIORef (psSyncBy st)
-    mapM_ (\(site, n) -> IO.hPutStrLn IO.stderr $ "LEK   sync " <> show n <> "x from " <> T.unpack site)
-        (take 25 (sortOn (Down . snd) (M.toList syncBy)))
+    syncT <- readIORef (psSyncT st)
+    let totalSync = sum [ t | Timing _ t _ <- M.elems syncT ]
+    return $
+        [ T.unpack label <> ", page over the websocket, " <> what <> ": " <> show el <> " ms, "
+          <> show sc <> " batches (" <> show (sb `div` 1024) <> " KB) sent, "
+          <> show rc <> " results (" <> show (rb `div` 1024) <> " KB) back, "
+          <> show yc <> " blocking sync requests (" <> show (yb `div` 1024) <> " KB)"
+        , "  round trips waited on: " <> show (round totalWait :: Int) <> " ms in all; "
+          <> "blocking requests, leksah's part: " <> show (round totalSync :: Int) <> " ms in all"
+        ] <>
+        [ "  ping round trip: " <> show (length pings) <> " pings, median "
+          <> show (round (pct 50) :: Int) <> " ms, 90% under " <> show (round (pct 90) :: Int)
+          <> " ms, slowest " <> show (round (maximum pings) :: Int) <> " ms"
+        | not (null pings)
+        , let sorted = sort pings
+              pct p = sorted !! min (length sorted - 1) (length sorted * p `div` 100) ] <>
+        [ "  waited " <> show n <> "x at " <> T.unpack site <> timed waitT site
+        | (site, n) <- take 25 (sortOn (Down . snd) (M.toList waitSites)) ] <>
+        [ "  sent " <> show (b `div` 1024) <> " KB in " <> show c <> " commands naming " <> T.unpack nm
+        | (nm, (c, b)) <- take 120 (sortOn (Down . fst . snd) (M.toList bytesBy)) ] <>
+        [ "  sync " <> show n <> "x from " <> T.unpack site <> timed syncT site
+        | (site, n) <- take 25 (sortOn (Down . snd) (M.toList syncBy)) ]
 #endif

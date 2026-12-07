@@ -93,6 +93,7 @@ import System.FilePath (isRelative, (</>))
 import System.IO (hSetBinaryMode)
 import System.IO.Unsafe (unsafePerformIO)
 import IDE.Utils.ExitImmediately (exitImmediately)
+import IDE.Web.WarpJSaddle (dropDeviceConnections, pageStatsReport)
 import IDE.Web.GhciMode
        (ghciMode, registerGhciCleanupNamed, stopForGhci, suspendForGhci)
 import IDE.Utils.Spawn
@@ -625,6 +626,18 @@ handleConn app conn = do
 
       -- window list: the OS windows and their ids, so `window focus N` and
       -- `screenshot --window N` have something to name.
+      -- remote-stats (leksah-cmd remote stats): each page connected over the
+      -- websocket — its round trips by call site and their times, blocking
+      -- requests, ping round trips — since its build.
+      ("remote-stats" : _) -> pageStatsReport >>= reply . T.unlines . map T.pack
+
+      -- remote-revoked ID (leksah-cmd remote revoke, after taking the phone
+      -- off the list): close the phone's open connections.
+      ("remote-revoked" : d : _) -> do
+        n <- dropDeviceConnections d
+        reply $ "Closed " <> T.pack (show n) <> " connection" <> (if n == 1 then "" else "s")
+          <> " of phone " <> d <> ".\n"
+
       ("window" : "list" : _) -> do
         ui <- readCell (appUi app)
         -- No frame column: _wwFrame is only ever constructed as Nothing (its

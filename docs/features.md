@@ -237,7 +237,10 @@ Turn remote access on with `leksah-cmd remote enable` (it adds an HTTPS
 listener on Leksah's port + 1000, gated by a token, with a self-signed
 certificate), then **Workspace ▸ Pair a Phone…** shows a QR code to scan.
 The code holds a one-time pairing code, not the token, and the app pins the
-certificate, so the connection is safe on a network you don't trust.
+certificate, so the connection is safe on a network you don't trust. Each
+phone paired this way gets a token of its own: `leksah-cmd remote devices`
+lists them and `leksah-cmd remote revoke ID` turns one away. On macOS the
+token and the certificate's key live in the login Keychain.
 
 The phone is **one more Leksah window**. Tap an agent's card or pick a
 terminal in the flipper and that terminal moves to the phone, resized for

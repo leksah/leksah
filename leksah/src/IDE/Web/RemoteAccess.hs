@@ -2,6 +2,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 -- | Who may talk to leksah's UI server.
 --
 -- Every window of the IDE is a page served by leksah's own Warp server, and a
@@ -62,6 +63,7 @@ module IDE.Web.RemoteAccess
   , revokePairCode
   , pairCodeLife
   , isLoopback
+  , deviceHeader
   ) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
@@ -91,13 +93,19 @@ import qualified Network.Wai as W
 import Network.Wai.Handler.Warp
        (defaultSettings, runSettings, setHost, setPort, setTimeout)
 import Network.Wai.Handler.WarpTLS (runTLS, tlsSettingsMemory)
-import System.Directory (doesFileExist)
+import Data.Time.Format.ISO8601 (iso8601Show)
+import System.Directory (doesFileExist, getModificationTime)
+#if !defined(mingw32_HOST_OS)
+import System.Posix.Files (ownerReadMode, ownerWriteMode, setFileMode, unionFileModes)
+#endif
 import System.Info (os)
 import qualified System.IO as IO
 import System.IO.Unsafe (unsafePerformIO)
 import System.Process (readProcess)
 
 import IDE.Paths (sidecarPath)
+import IDE.Web.RemoteSecrets
+       (Device(..), Secret(..), devicesFile, readDevices, readSecret, remoteOnFile, writeDevices)
 
 -- | Serve leksah's UI on loopback port @p@, and over HTTPS on
 -- @'remotePort' p@ as well if remote access is on when it starts.  Both stop
@@ -151,11 +159,14 @@ serveRemoteWhenFree p app = go False
 serveRemote :: Int -> W.Application -> IO ()
 serveRemote p app = do
   certF <- remoteCertFile
-  keyF  <- remoteKeyFile
-  ok <- (&&) <$> doesFileExist certF <*> doesFileExist keyF
-  pems <- if not ok then return Nothing else
-    (Just <$> ((,) <$> B.readFile certF <*> B.readFile keyF))
-      `catch` \(_ :: IOException) -> return Nothing
+  -- The key from the login Keychain on macOS ("IDE.Web.RemoteSecrets"),
+  -- the certificate (public) from its file.
+  mkey <- readSecret TlsKey
+  certOk <- doesFileExist certF
+  pems <- case mkey of
+    Just key | certOk -> (Just . (, key) <$> B.readFile certF)
+                           `catch` \(_ :: IOException) -> return Nothing
+    _ -> return Nothing
   case pems of
    Nothing -> say "LEK remote access is on, but there is no certificate: run `leksah-cmd remote enable` again"
    Just (cert, key) -> case certFingerprintOf cert of
@@ -287,13 +298,105 @@ remoteKeyFile  = sidecarPath "remote-tls/key.pem"
 
 -- | The token, if remote access is on.  A token shorter than 32 characters
 -- (a hand-edited file) is treated as none.
+--
+-- Asked on every request, so it costs a @stat@: remote access is on while
+-- 'remoteOnFile' exists, and the token (in the login Keychain on macOS) is
+-- read again only when that file's time changes (@remote enable|reset@
+-- rewrite it).  An install from before the marker (a token file, no marker)
+-- counts as on.
 readRemoteToken :: IO (Maybe B.ByteString)
 readRemoteToken = (`catch` \(_ :: SomeException) -> return Nothing) $ do
-  f <- remoteTokenFile
+  on <- remoteOnFile
+  ex <- doesFileExist on
+  legacy <- if ex then return False else remoteTokenFile >>= doesFileExist
+  when legacy $ B.writeFile on ""
+  if not (ex || legacy) then return Nothing else do
+    t <- getModificationTime on
+    readIORef tokenCache >>= \case
+      Just (t', tok) | t' == t -> return tok
+      _ -> do
+        mt <- fmap (BC.filter isAlphaNum) <$> readSecret Token
+        let tok = case mt of
+              Just v | B.length v >= 32 -> Just v
+              _                         -> Nothing
+        writeIORef tokenCache (Just (t, tok))
+        return tok
+
+{-# NOINLINE tokenCache #-}
+tokenCache :: IORef (Maybe (UTCTime, Maybe B.ByteString))
+tokenCache = unsafePerformIO (newIORef Nothing)
+
+-- | The phones paired with a code, read again only when the file changes.
+currentDevices :: IO [Device]
+currentDevices = (`catch` \(_ :: SomeException) -> return []) $ do
+  f <- devicesFile
   ex <- doesFileExist f
-  if not ex then return Nothing else do
-    t <- BC.filter isAlphaNum <$> B.readFile f
-    return (if B.length t >= 32 then Just t else Nothing)
+  if not ex then [] <$ writeIORef devicesCache Nothing else do
+    t <- getModificationTime f
+    readIORef devicesCache >>= \case
+      Just (t', ds) | t' == t -> return ds
+      _ -> do
+        ds <- readDevices
+        writeIORef devicesCache (Just (t, ds))
+        return ds
+
+{-# NOINLINE devicesCache #-}
+devicesCache :: IORef (Maybe (UTCTime, [Device]))
+devicesCache = unsafePerformIO (newIORef Nothing)
+
+-- | Who a presented token belongs to: the shared token's holder ("shared":
+-- @remote url@'s links, phones paired before codes gave their own), or a
+-- phone paired with a code (its id).  Nothing: no one.
+tokenOwner :: B.ByteString -> B.ByteString -> IO (Maybe Text)
+tokenOwner shared cand
+  | sameToken shared cand = return (Just "shared")
+  | otherwise = do
+      ds <- currentDevices
+      let h = BC.pack (hashHex cand)
+      return $ case [ devId d | d <- ds, sameToken (BC.pack (devHash d)) h ] of
+        (i : _) -> Just (T.pack i)
+        []      -> Nothing
+
+hashHex :: B.ByteString -> String
+hashHex = show . hashWith SHA256
+
+-- | The request header the gate sets to say which token a remote request
+-- came with ('tokenOwner'), so a phone's connections can be found and closed
+-- when it is turned away ("IDE.Web.WarpJSaddle").  Any copy a client sends
+-- is removed first.
+deviceHeader :: H.HeaderName
+deviceHeader = "X-Leksah-Device"
+
+-- | A new phone, paired with a code: its own token (returned), with only its
+-- hash kept ('IDE.Web.RemoteSecrets.Device').
+addDevice :: W.Request -> IO B.ByteString
+addDevice req = do
+  tokBytes <- getRandomBytes 32 :: IO B.ByteString
+  idBytes  <- getRandomBytes 3 :: IO B.ByteString
+  now <- getCurrentTime
+  let tok = BC.pack (concatMap (printf "%02x") (B.unpack tokBytes))
+      i = concatMap (printf "%02x") (B.unpack idBytes)
+      ua = maybe "" (map toLower . BC.unpack) (lookup H.hUserAgent (W.requestHeaders req))
+      -- (the apps pair with their HTTP client, not the web view: iOS's
+      -- says CFNetwork and Darwin, Android's okhttp or Dalvik)
+      name | "ipad" `isInfixOf'` ua      = "iPad"
+           | "iphone" `isInfixOf'` ua    = "iPhone"
+           | "android" `isInfixOf'` ua || "dalvik" `isInfixOf'` ua
+             || "okhttp" `isInfixOf'` ua = "Android"
+           | "cfnetwork" `isInfixOf'` ua = "iPhone/iPad (Leksah app)"
+           | otherwise                   = "unknown device"
+      isInfixOf' n h = any (n `isPrefixOf`) (tails h)
+      addr = takeWhile (/= ':') (show (W.remoteHost req))
+  ds <- readDevices
+  writeDevices ownerOnly (ds <> [Device i (hashHex tok) (takeWhile (/= '.') (iso8601Show now) <> "Z") name addr])
+  IO.hPutStrLn IO.stderr $ "LEK paired a phone (" <> name <> ", id " <> i <> ") at " <> show (W.remoteHost req)
+  return tok
+  where
+    ownerOnly f = do
+      B.writeFile f ""
+#if !defined(mingw32_HOST_OS)
+      setFileMode f (ownerReadMode `unionFileModes` ownerWriteMode)
+#endif
 
 -- | A connection from this machine.
 isLoopback :: SockAddr -> Bool
@@ -344,27 +447,42 @@ remoteGate app req respond
                     Nothing   -> return False
             if ok
               then do
-                IO.hPutStrLn IO.stderr $ "LEK paired a phone at " <> show (W.remoteHost req)
+                -- The phone gets a token of its own, not the shared one,
+                -- so it can be turned away alone (@remote revoke@).
+                devTok <- addDevice req
                 respond $ W.responseLBS H.status200
                   [ (H.hContentType, "text/plain; charset=utf-8")
                   , (H.hCacheControl, "no-store") ]
-                  (LBS.fromStrict tok)
+                  (LBS.fromStrict devTok)
               else refuse req respond
                 "That pairing code is not valid: it has been used, or it has expired. Show a new one with Workspace > Pair a Phone..."
-        | any (sameToken tok) (cookieValues req) -> app req respond
-        | Just (Just t) <- lookup tokenParam (W.queryString req)
-        , sameToken tok t ->
-            respond $ W.responseLBS H.status302
-              [ (H.hLocation, W.rawPathInfo req <> H.renderQuery True
-                                (filter ((`notElem` [tokenParam, certParam]) . fst)
-                                        (W.queryString req)))
-              , ("Set-Cookie", cookieName <> "=" <> tok
-                  <> "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=31536000")
-              , (H.hCacheControl, "no-store") ]
-              ""
-        | otherwise -> refuse req respond $
-            "This leksah needs its remote-access token: open the URL "
-            <> "`leksah-cmd remote url` prints on the machine running it."
+        | otherwise -> do
+            fromCookie <- firstOwner tok (cookieValues req)
+            fromParam <- case lookup tokenParam (W.queryString req) of
+              Just (Just t) -> fmap (, t) <$> tokenOwner tok t
+              _             -> return Nothing
+            -- A token in the URL wins over the cookie, and replaces it: a
+            -- phone that pairs again comes back with its new token while
+            -- its old cookie still holds the shared one.
+            case (fromParam, fromCookie) of
+              (Nothing, Just who) -> app (tagged who) respond
+              (Just (_, t), _) -> respond $ W.responseLBS H.status302
+                [ (H.hLocation, W.rawPathInfo req <> H.renderQuery True
+                                  (filter ((`notElem` [tokenParam, certParam]) . fst)
+                                          (W.queryString req)))
+                , ("Set-Cookie", cookieName <> "=" <> t
+                    <> "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=31536000")
+                , (H.hCacheControl, "no-store") ]
+                ""
+              _ -> refuse req respond $
+                "This leksah needs its remote-access token: open the URL "
+                <> "`leksah-cmd remote url` prints on the machine running it."
+  where
+    firstOwner _ [] = return Nothing
+    firstOwner tok (c : cs) = tokenOwner tok c >>= maybe (firstOwner tok cs) (return . Just)
+    tagged who = req { W.requestHeaders =
+      (deviceHeader, BC.pack (T.unpack who))
+        : filter ((/= deviceHeader) . fst) (W.requestHeaders req) }
 
 -- | The most a pairing request's body may be: the 64-hex-digit code, with
 -- room for a trailing newline.

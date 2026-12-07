@@ -36,11 +36,12 @@ import Data.Aeson.Key (Key)
 import qualified Data.Aeson.KeyMap as KM (KeyMap, insert, lookup, toList)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8 (getLine)
+import qualified Data.ByteString.Char8 as BC (pack, unpack)
 import qualified Data.ByteString.Lazy as BL (toStrict, writeFile)
 import qualified Data.ByteString.Lazy.Char8 as BL8 (putStrLn)
 import Data.IORef (IORef, newIORef, atomicModifyIORef')
 import Data.Char (isSpace, isDigit, isHexDigit, toLower)
-import Data.List (isPrefixOf, isInfixOf, dropWhileEnd, sortBy, stripPrefix, tails, nub)
+import Data.List (isPrefixOf, isInfixOf, dropWhileEnd, intercalate, sortBy, stripPrefix, tails, nub)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Ord (comparing)
 import Data.Text (Text)
@@ -65,6 +66,9 @@ import System.IO
         BufferMode(LineBuffering), isEOF)
 import System.IO.Unsafe (unsafePerformIO)
 import System.Posix.Process (exitImmediately, getProcessID)
+import IDE.Web.RemoteSecrets
+       (Secret(..), Device(..), readSecret, writeSecret, deleteSecret, secretsDir,
+        remoteOnFile, devicesFile, readDevices, writeDevices)
 import System.Posix.Files (setFileMode, ownerModes, ownerReadMode, ownerWriteMode, unionFileModes)
 import System.Posix.Signals
        (Handler(CatchOnce), installHandler, sigHUP, sigINT, sigTERM,
@@ -267,6 +271,10 @@ main = getArgs >>= \case
 
   -- remote: access from other machines (IDE.Web.RemoteAccess).  Files only,
   -- so it works whether or not leksah is running.
+  -- …except stats, which asks the running leksah: what each page connected
+  -- over the websocket (a phone, a browser) is costing — round trips by
+  -- call site and how long they took, blocking requests, ping times.
+  ("remote":"stats":_) -> send ["remote-stats"]
   ("remote":rest) -> remoteCmd rest
 
   -- ping: exit 0 if the UI answered, 1 otherwise (for scripting).
@@ -1764,61 +1772,96 @@ hooksInstall args = do
 remoteCmd :: [String] -> IO ()
 remoteCmd = \case
   ["enable"] -> do
-    old <- remoteTokenPath >>= readRemoteToken
+    old <- readRemoteToken
     tok <- maybe newRemoteToken return old
-    fp <- remoteCertFingerprint >>= maybe newRemoteCert return
+    fp <- haveKeyAndCert >>= \case
+      Just fp -> return fp
+      Nothing -> newRemoteCert
+    markRemoteOn
     putStrLn $ if isJust old then "Remote access was already on." else "Remote access is on."
     putStrLn "If leksah is running, restart it (leksah-cmd restart) so that it listens\n\
              \on the network.  Then open one of these in the Leksah app on the phone:"
     remoteUrls tok fp >>= mapM_ (putStrLn . ("  " <>))
     putStrLn "(Or Workspace ▸ Pair a Phone… in leksah shows a QR code to scan.)"
   ["reset"] -> do
-    -- New token AND certificate: every paired phone has to pair again.
+    -- New token AND certificate, and no paired phones: every phone has to
+    -- pair again.
     tok <- newRemoteToken
     fp <- newRemoteCert
+    writeDevices privateFile []
+    markRemoteOn
     putStrLn "Made a new token and certificate: phones paired before are turned away.\n\
              \Restart leksah (leksah-cmd restart), then pair again with one of these:"
     remoteUrls tok fp >>= mapM_ (putStrLn . ("  " <>))
   ["disable"] -> do
-    f <- remoteTokenPath
-    ex <- doesFileExist f
-    when ex $ removeFile f
-    putStrLn $ if ex
+    on <- remoteOnFile >>= doesFileExist
+    old <- readRemoteToken
+    remoteOnFile >>= removeIfExists
+    deleteSecret Token
+    devicesFile >>= removeIfExists
+    putStrLn $ if on || isJust old
       then "Remote access is off: other machines are turned away now, and after a\n\
            \restart leksah stops listening on the network."
       else "Remote access was already off."
   ["url"] -> pairingUrlsOrExit >>= mapM_ putStrLn
-  s | s `elem` [[], ["status"]] -> remoteTokenPath >>= readRemoteToken >>= \case
+  ["devices"] -> readDevices >>= \case
+    [] -> putStrLn "No phones paired with a code (Workspace ▸ Pair a Phone…)."
+    ds -> do
+      putStrLn "# id\tpaired (UTC)\t\tdevice\tfrom"
+      mapM_ (\d -> putStrLn (intercalate "\t" [devId d, devPairedAt d, devName d, devAddress d])) ds
+  ["revoke", i] -> do
+    ds <- readDevices
+    case filter ((== i) . devId) ds of
+      [] -> hPutStrLn stderr ("No paired phone " <> i <> " (leksah-cmd remote devices lists them).") >> exitFailure
+      _ -> do
+        writeDevices privateFile (filter ((/= i) . devId) ds)
+        -- A running leksah also drops the phone's open connections now.
+        r <- tryReply ["remote-revoked", i]
+        putStrLn $ "Phone " <> i <> " is turned away."
+          <> maybe " (leksah isn't running.)" (\t -> " " <> T.unpack (T.strip t)) r
+  s | s `elem` [[], ["status"]] -> readRemoteToken >>= \case
     Nothing -> putStrLn "Remote access is off."
     Just _  -> do
       port <- leksahPortEnv
+      n <- length <$> readDevices
       putStrLn $ "Remote access is on: HTTPS on port " <> show (port + 1000)
-                 <> " (leksah-cmd remote url prints the URL to open)."
-  _ -> hPutStrLn stderr "usage: leksah-cmd remote enable|reset|disable|url|status" >> exitFailure
+                 <> " (leksah-cmd remote url prints the URL to open); "
+                 <> show n <> " phone" <> (if n == 1 then "" else "s")
+                 <> " paired with a code (leksah-cmd remote devices)."
+  _ -> hPutStrLn stderr "usage: leksah-cmd remote enable|reset|disable|url|status|devices|revoke ID|stats" >> exitFailure
 
 -- | The pairing URLs, or say why there are none and exit.
 pairingUrlsOrExit :: IO [String]
 pairingUrlsOrExit = do
-  mtok <- remoteTokenPath >>= readRemoteToken
+  mtok <- readRemoteToken
   mfp  <- remoteCertFingerprint
   case (mtok, mfp) of
     (Just tok, Just fp) -> remoteUrls tok fp
     (Nothing, _) -> hPutStrLn stderr "Remote access is off (leksah-cmd remote enable)." >> exitFailure
     (_, Nothing) -> hPutStrLn stderr "There is no certificate: run leksah-cmd remote enable." >> exitFailure
 
--- | Write a fresh random token (owner-only) and return it.
+-- | Store a fresh random token (IDE.Web.RemoteSecrets: the login Keychain
+-- on macOS, an owner-only file elsewhere) and return it.
 newRemoteToken :: IO String
 newRemoteToken = do
-  f <- remoteTokenPath
   bytes <- withBinaryFile "/dev/urandom" ReadMode (`BS.hGet` 32)
-  createDirectoryIfMissing True (takeDirectory f)
-  privateFile f
   let t = concatMap hexByte (BS.unpack bytes)
-  writeFile f (t <> "\n")
+  writeSecret privateFile Token (BC.pack t)
   return t
   where
     hexByte b = [hexDigit (b `div` 16), hexDigit (b `mod` 16)]
     hexDigit n = "0123456789abcdef" !! fromIntegral n
+
+-- | Remote access is on: the marker leksah checks on every request (its new
+-- time also tells a running leksah to read the token again).
+markRemoteOn :: IO ()
+markRemoteOn = do
+  f <- remoteOnFile
+  createDirectoryIfMissing True (takeDirectory f)
+  writeFile f ""
+
+removeIfExists :: FilePath -> IO ()
+removeIfExists f = doesFileExist f >>= \ex -> when ex (removeFile f)
 
 -- | An empty file only its owner can read, ready for a secret.
 privateFile :: FilePath -> IO ()
@@ -1826,36 +1869,52 @@ privateFile f = do
   writeFile f ""
   setFileMode f (ownerReadMode `unionFileModes` ownerWriteMode)
 
-remoteTokenPath :: IO FilePath
-remoteTokenPath = (\h -> h </> ".leksah-0.17" </> "remote-access-token") <$> getHomeDirectory
+-- | The token, if remote access is on.
+readRemoteToken :: IO (Maybe String)
+readRemoteToken = do
+  on <- remoteOnFile >>= doesFileExist
+  -- (an install from before the marker: its token file says it is on)
+  legacy <- (</> "remote-access-token") <$> secretsDir >>= doesFileExist
+  if not (on || legacy) then return Nothing else do
+    when (not on) markRemoteOn
+    t <- maybe "" (filter isHexDigit . BC.unpack) <$> readSecret Token
+    return (if length t >= 32 then Just t else Nothing)
 
--- | Where the remote-access HTTPS certificate and key live; must match
--- IDE.Web.RemoteAccess's remoteCertFile / remoteKeyFile.
+-- | Where the remote-access HTTPS certificate lives; must match
+-- IDE.Web.RemoteAccess's remoteCertFile.  (Its key is a secret:
+-- IDE.Web.RemoteSecrets.)
 remoteTlsDir :: IO FilePath
-remoteTlsDir = (\h -> h </> ".leksah-0.17" </> "remote-tls") <$> getHomeDirectory
+remoteTlsDir = (</> "remote-tls") <$> secretsDir
+
+-- | The certificate's fingerprint, if there is a certificate AND its key.
+haveKeyAndCert :: IO (Maybe String)
+haveKeyAndCert = readSecret TlsKey >>= \case
+  Nothing -> return Nothing
+  Just _  -> remoteCertFingerprint
 
 -- | Make a new self-signed certificate (P-256, ten years) with openssl, and
 -- return its fingerprint.  Its name doesn't matter: the apps pin the
--- fingerprint, not a name.
+-- fingerprint, not a name.  The key goes from openssl's stdout to the
+-- certificate request's stdin and into the secret store: it is never
+-- written to a file (on macOS).
 newRemoteCert :: IO String
 newRemoteCert = do
   d <- remoteTlsDir
   createDirectoryIfMissing True d
   setFileMode d ownerModes
-  let key = d </> "key.pem"
-      cert = d </> "cert.pem"
-  privateFile key
-  run ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key]
-  run ["req", "-new", "-x509", "-key", key, "-out", cert, "-days", "3650",
-       "-subj", "/CN=leksah remote access"]
+  let cert = d </> "cert.pem"
+  key <- run "" ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]
+  _ <- run key ["req", "-new", "-x509", "-key", "/dev/stdin", "-out", cert, "-days", "3650",
+                "-subj", "/CN=leksah remote access"]
+  writeSecret privateFile TlsKey (BC.pack key)
   remoteCertFingerprint >>= maybe (hPutStrLn stderr "openssl made no certificate" >> exitFailure) return
   where
-    run args = do
-      (code, _, err) <- readProcessWithExitCode "openssl" args ""
+    run input args = do
+      (code, out, err) <- readProcessWithExitCode "openssl" args input
         `catch` \(e :: IOException) -> return (ExitFailure 127, "", show e)
       case code of
         ExitFailure _ -> hPutStrLn stderr ("openssl " <> unwords (take 2 args) <> " failed: " <> err) >> exitFailure
-        _ -> return ()
+        _ -> return out
 
 -- | The SHA-256 fingerprint (lower-case hex) of the certificate, if there is one.
 remoteCertFingerprint :: IO (Maybe String)
@@ -1867,13 +1926,6 @@ remoteCertFingerprint = do
              `catch` \(_ :: IOException) -> return ""
     let fp = map toLower . filter isHexDigit . drop 1 $ dropWhile (/= '=') out
     return (if length fp == 64 then Just fp else Nothing)
-
-readRemoteToken :: FilePath -> IO (Maybe String)
-readRemoteToken f = doesFileExist f >>= \case
-  False -> return Nothing
-  True  -> do
-    t <- filter isHexDigit <$> readFile f
-    return (if length t >= 32 then Just t else Nothing)
 
 leksahPortEnv :: IO Int
 leksahPortEnv = maybe (3367 :: Int) id . (>>= readMaybe) <$> lookupEnv "LEKSAH_PORT"
