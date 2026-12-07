@@ -222,7 +222,7 @@ jobs:
           source-repository-package
             type:     git
             location: https://github.com/ghcjs/reflex-dom
-            tag:      e57a114c5121b8fecf9eece3ee196d28120e908a
+            tag:      6cc7db71ebf11c96230b191562156578f4265303
             subdir:   reflex-dom-core
 
           index-state:                 2026-11-14T01:29:20Z
