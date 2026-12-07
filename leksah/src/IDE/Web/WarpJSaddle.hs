@@ -78,6 +78,7 @@ import Language.Javascript.JSaddle.Types (Batch(..), JSM, JSContextRef(..), Resu
 
 import IDE.Web.WindowScope (ConnectionGone(..), connectionClosed)
 import IDE.Web.InputSink (deliverInput)
+import Reflex.Dom.Builder.Immediate (setAsyncElementEvents)
 import qualified Data.Text.Encoding.Error as TE (lenientDecode)
 
 jsaddleOrWatched :: ConnectionOptions -> JSM () -> Application -> IO Application
@@ -120,6 +121,12 @@ jsaddleOrWatched opts0 entryPoint otherApp = do
                             liftIO $ atomicModifyIORef' syncHandlers (\m -> (M.insert syncKey processSyncResult m, ()))
                             liftIO $ atomicModifyIORef' asyncHandlers (\m -> (M.insert syncKey processResult m, ()))
                             liftIO $ sendTextData conn (encode syncKey)
+                            -- A page over the network (a phone, a browser):
+                            -- plain click/dblclick listeners don't hold it
+                            -- for a round trip (reflex-dom's
+                            -- 'setAsyncElementEvents'; the native windows
+                            -- don't come through here, and keep theirs).
+                            setAsyncElementEvents True
                             entryPoint
                     -- The socket is watched WHILE the window builds: a build
                     -- waiting on a browser that went away is interrupted, and

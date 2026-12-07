@@ -56,12 +56,14 @@ source-repository-package
 -- mirroring ghcjs-dom's; see the arch(javascript) constraints below.  Switch
 -- to Hackage once it is released.  The tag is on the fork's hkm/dom-walk-in-js
 -- branch: that, plus DOM walks in one JS call under jsaddle (a round trip per
--- node made phones over jsaddle-warp very slow) and reflex-frp/develop's
--- hydration fix for keyed collections.
+-- node made phones over jsaddle-warp very slow), reflex-frp/develop's
+-- hydration fix for keyed collections, and setAsyncElementEvents (plain
+-- click/dblclick listeners that don't hold a jsaddle-warp page for a round
+-- trip; IDE.Web.WarpJSaddle turns it on for network pages).
 source-repository-package
   type: git
   location: https://github.com/ghcjs/reflex-dom
-  tag: dbbe22d050c71e68ba2dcde0c346c4990b8da039
+  tag: 6cc7db71ebf11c96230b191562156578f4265303
   subdir: reflex-dom-core
 
 package reflex

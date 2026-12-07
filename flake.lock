@@ -797,17 +797,17 @@
     "reflex-dom-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796465402,
-        "narHash": "sha256-RYDz3v3f957JClvJ+ETgI92+T9LQgtbx11mQvSfH9T8=",
+        "lastModified": 1796620405,
+        "narHash": "sha256-QnAmfzBfcnesFGgUle9CcU9nUhSAV17C65gA3UMNqjI=",
         "owner": "ghcjs",
         "repo": "reflex-dom",
-        "rev": "dbbe22d050c71e68ba2dcde0c346c4990b8da039",
+        "rev": "6cc7db71ebf11c96230b191562156578f4265303",
         "type": "github"
       },
       "original": {
         "owner": "ghcjs",
         "repo": "reflex-dom",
-        "rev": "dbbe22d050c71e68ba2dcde0c346c4990b8da039",
+        "rev": "6cc7db71ebf11c96230b191562156578f4265303",
         "type": "github"
       }
     },

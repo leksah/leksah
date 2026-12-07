@@ -17,7 +17,7 @@
   inputs.flake-compat.url = "https://flakehub.com/f/edolstra/flake-compat/1.tar.gz";
   inputs.flake-utils.url = "github:numtide/flake-utils";
   # reflex-dom-core 0.9.0.0, not on Hackage yet (see cabal.project).
-  inputs.reflex-dom-src.url = "github:ghcjs/reflex-dom/dbbe22d050c71e68ba2dcde0c346c4990b8da039";
+  inputs.reflex-dom-src.url = "github:ghcjs/reflex-dom/6cc7db71ebf11c96230b191562156578f4265303";
   inputs.reflex-dom-src.flake = false;
   # ffcabal lives in its own repo now; same wiring as above.
   inputs.ffcabal-src.url = "github:leksah/ffcabal/ad54e7188587423e60d34b76334b526f5e36deed";
@@ -94,7 +94,7 @@
                 # inputs so the haskell.nix planner resolves them without a
                 # network fetch (pure eval).
                 inputMap = {
-                  "https://github.com/ghcjs/reflex-dom/dbbe22d050c71e68ba2dcde0c346c4990b8da039" = inputs.reflex-dom-src;
+                  "https://github.com/ghcjs/reflex-dom/6cc7db71ebf11c96230b191562156578f4265303" = inputs.reflex-dom-src;
                   "https://github.com/leksah/ffcabal/ad54e7188587423e60d34b76334b526f5e36deed" = inputs.ffcabal-src;
                 };
               };
