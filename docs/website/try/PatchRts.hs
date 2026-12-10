@@ -41,9 +41,13 @@
 --    addFunction,removeFunction,getEmptyTableSlot), and that flag OVERRIDES
 --    the settings-level "-sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8" (emcc:
 --    last -s wins) — so the boot aborts "'HEAP8' was not exported".
---    Redefine the two exports as live getters over the glue's internal view
---    variables (live so they track memory growth).  Proper fix upstream: add
---    HEAP8,HEAPU8 to the mem.js pragma (stable-haskell/ghc).
+--    Redefine the two exports as live getters (live so they track memory
+--    growth).  HEAP8 is the glue's internal view variable; HEAPU8 is a
+--    Uint8Array over the same buffer, cached until the buffer changes,
+--    because not every glue has a HEAPU8 variable: mainline GHC 9.14.2's
+--    emscripten (the devx JS shell) only creates the views it uses itself
+--    (HEAP8, HEAP32, HEAPU32).  Proper fix upstream: add HEAP8,HEAPU8 to the
+--    mem.js pragma (stable-haskell/ghc).
 --
 -- Exact-text replacements.  'Strict' asserts each occurs exactly once — if a
 -- GHC upgrade changes the RTS shim text this fails loudly instead of silently
@@ -196,7 +200,12 @@ replacements =
   , ( "unexportedSymbols.forEach(unexportedRuntimeSymbol);"
     , tl [ "unexportedSymbols.forEach(unexportedRuntimeSymbol);"
          , "Object.defineProperty(Module,'HEAP8',{configurable:true,get:()=>HEAP8});"
-         , "Object.defineProperty(Module,'HEAPU8',{configurable:true,get:()=>HEAPU8});" ] )
+         , "var h$heapU8 = null;"
+         , "Object.defineProperty(Module,'HEAPU8',{configurable:true,get:()=>{"
+         , "  var b = HEAP8.buffer;"
+         , "  if (h$heapU8 === null || h$heapU8.buffer !== b) h$heapU8 = new Uint8Array(b);"
+         , "  return h$heapU8;"
+         , "}});" ] )
 
     -- --- bounds-tolerant DataView for static literals (see item 3) -------
   , ( tl [ "function h$rawStringData(str) {"
