@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -116,6 +117,20 @@ dispatchTag win tag = do
       Just act -> withApp act
     [] -> return ()
 
+-- | What @fileDialog*Finish@ returns.  haskell-gi generates the bindings from
+-- the installed GTK's introspection data, and GTK changed its annotation: with
+-- older GTKs (Ubuntu 24.04's 4.14) the result is nullable, @Maybe File@; with
+-- newer ones (nixpkgs' 4.22) it is a plain @File@ (a cancelled dialog throws,
+-- as it always did).  Either way it becomes a @Maybe File@ here.
+class FinishedFile r where
+  finishedFile :: r -> Maybe Gio.File
+
+instance FinishedFile Gio.File where
+  finishedFile = Just
+
+instance FinishedFile (Maybe Gio.File) where
+  finishedFile = id
+
 -- | Native GTK4 open-file dialog; the chosen path goes through the same
 -- bridge the macOS NSOpenPanel uses.
 openFilePanel :: Gtk.ApplicationWindow -> IO ()
@@ -124,7 +139,7 @@ openFilePanel win = postGUIAsync $ do
   Gtk.fileDialogOpen d (Just win) (Nothing :: Maybe Gio.Cancellable) . Just $
     \_ res ->
       try (Gtk.fileDialogOpenFinish d res) >>= \case
-        Right mfile -> forM_ mfile $ \file -> Gio.fileGetPath file >>= mapM_ deliverOpenedFile
+        Right r -> forM_ (finishedFile r) $ \file -> Gio.fileGetPath file >>= mapM_ deliverOpenedFile
         Left (_ :: SomeException) -> return ()  -- dismissed
 
 -- | The Add Project… dialog's Browse button.  GTK4 has @fileDialogOpen@ OR
@@ -142,13 +157,13 @@ pickPathPanel win mode tok = postGUIAsync $ do
       Gtk.fileDialogSelectFolder d (Just win) (Nothing :: Maybe Gio.Cancellable) . Just $
         \_ res ->
           try (Gtk.fileDialogSelectFolderFinish d res) >>= \case
-            Right mfile -> forM_ mfile $ \file -> Gio.fileGetPath file >>= mapM_ (deliverPickedPath tok)
+            Right r -> forM_ (finishedFile r) $ \file -> Gio.fileGetPath file >>= mapM_ (deliverPickedPath tok)
             Left (_ :: SomeException) -> return ()  -- dismissed
     _ ->
       Gtk.fileDialogOpen d (Just win) (Nothing :: Maybe Gio.Cancellable) . Just $
         \_ res ->
           try (Gtk.fileDialogOpenFinish d res) >>= \case
-            Right mfile -> forM_ mfile $ \file -> Gio.fileGetPath file >>= mapM_ (deliverPickedPath tok)
+            Right r -> forM_ (finishedFile r) $ \file -> Gio.fileGetPath file >>= mapM_ (deliverPickedPath tok)
             Left (_ :: SomeException) -> return ()
 
 -- | Translate a key spec like @\"cmd+ctrl+s\"@ to a GTK accelerator string.
