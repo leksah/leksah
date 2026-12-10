@@ -45,6 +45,19 @@ let
   posixPtyPatched = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isMusl ''
     packages: ${patchedHackage "posix-pty" "0.2.2" ./patches/posix-pty-musl.patch}
   '';
+  # aarch64-darwin: GHC's in-process runtime linker places each object it
+  # loads for Template Haskell somewhere in the address space and fails once
+  # a relocation target is more than 4 GB away ("internal error: Relocation
+  # target for GOT_LOAD_PAGE21 out of range").  lsp-types' TH splices load
+  # enough code (60-odd dependencies) to hit that every time with
+  # ghc914-sh; the external interpreter (ghc-iserv, a fresh process that
+  # loads only what the splices need) builds it.  In cabal.project text,
+  # not nix-module ghcOptions, for the reason given at clibNoRts.
+  darwinExternalInterpreter = pkgs.lib.optionalString
+      (pkgs.stdenv.hostPlatform.isDarwin && pkgs.stdenv.hostPlatform.isAarch64) ''
+    package lsp-types
+      ghc-options: -fexternal-interpreter
+  '';
   # Under the v2 slice builder a slice builds one component, but cabal's
   # solver still resolves the whole package, executables included.  The
   # stable-haskell mingw compiler preinstalls no boot libraries (they are
@@ -143,6 +156,7 @@ in
 rec {
     projectFileName = "cabal.project";
     cabalProjectLocal = clibNoRts + cabalDoctestPatched + posixPtyPatched
+      + darwinExternalInterpreter
       + windowsProjectLocal
       + hsloggerNoNetworkJs;
     # ghc914-sh: the stable-haskell GHC 9.14 (haskell.nix master) that can
@@ -366,7 +380,7 @@ rec {
             "allow-newer: cabal-add:Cabal-syntax, cabal-add:Cabal\n"
             + "constraints: haskell-language-server -dynamic\n"
             + "constraints: haskell-language-server -ormolu -fourmolu\n"
-            + clibNoRts + hlsDepsPatched;
+            + clibNoRts + hlsDepsPatched + darwinExternalInterpreter;
         };
       };
       buildInputs = [
