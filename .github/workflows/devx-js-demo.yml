@@ -69,6 +69,19 @@ jobs:
 
       # Outside the project: there the JS shell's cabal would need a plain
       # `ghc` (its wrapper passes the JS compiler to building commands only).
+      # A standard runner has 16 GB, and GHC's JavaScript backend on
+      # jsaddle-dom (allowed a 10 GB heap in cabal.project) next to a second
+      # job ran it out: the runner stopped answering.  Swap on the runner's
+      # scratch disk gives it room.
+      - name: more swap
+        shell: bash
+        run: |
+          sudo fallocate -l 24G /mnt/devx-swap
+          sudo chmod 600 /mnt/devx-swap
+          sudo mkswap /mnt/devx-swap
+          sudo swapon /mnt/devx-swap
+          free -h
+
       - name: update cabal index
         run: cd "$RUNNER_TEMP" && cabal update
 
