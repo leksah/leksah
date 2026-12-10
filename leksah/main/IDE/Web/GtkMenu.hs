@@ -32,7 +32,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified GI.GLib as GLib
        (idleAdd, variantTypeNew, pattern PRIORITY_DEFAULT)
 import qualified GI.Gio as Gio
-       (Cancellable, Menu, SimpleAction, actionMapAddAction, applicationQuit,
+       (Cancellable, File, Menu, SimpleAction, actionMapAddAction, applicationQuit,
         fileGetPath, menuAppendItem, menuAppendSection, menuAppendSubmenu,
         menuItemNew, menuItemSetActionAndTargetValue, menuNew, menuRemoveAll,
         onSimpleActionActivate, simpleActionNew, simpleActionSetEnabled)
