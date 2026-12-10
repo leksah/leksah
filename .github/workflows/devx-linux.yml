@@ -1,0 +1,73 @@
+# Build leksah on Linux in a haskell.nix devx shell (see
+# https://github.com/ican-group/haskell.nix/blob/master/docs/reference/devx.md):
+# a prebuilt GHC 9.14 + cabal + common C libraries, installed from
+# ghcr.io/ican-group/devx with no Nix evaluation.  It runs next to the
+# haskell-ci workflow (haskell-ci.yml, ghcup's GHC + Ubuntu's GTK) so the two
+# can be compared; it builds the same thing (`cabal build all` with the
+# repo's cabal.project).
+#
+# The devx shells have no GTK, so the GTK4 / WebKitGTK 6.0 stack the Linux
+# front end needs comes from nixpkgs (nix/devx-extras.nix, the nixpkgs pinned
+# in flake.lock), as search paths the devx shell appends to.
+name: devx Linux
+on:
+  - push
+  - pull_request
+  - workflow_dispatch
+jobs:
+  linux:
+    name: devx - Linux - ghc914
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        # Every step runs inside the devx shell unless it says otherwise.
+        shell: devx {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the devx shell
+        id: devx
+        # Pinned to the haskell.nix commit in flake.lock; the shell itself is
+        # the latest tested one for that compiler.
+        uses: ican-group/haskell.nix/.github/actions/devx@9e13cdc62f5372f99ae5b09d9011528ad7245ecf
+        with:
+          compiler: ghc914
+
+      - name: GTK4 and WebKitGTK from nixpkgs
+        shell: bash
+        run: |
+          nix --extra-experimental-features nix-command \
+            print-dev-env --json -f nix/devx-extras.nix gtk > "$RUNNER_TEMP/gtk-env.json"
+          jq -r '.variables | to_entries[]
+                 | select(.key | test("^(PKG_CONFIG_PATH|XDG_DATA_DIRS|GI_TYPELIB_PATH)$"))
+                 | "\(.key)=\(.value.value)"' "$RUNNER_TEMP/gtk-env.json" >> "$GITHUB_ENV"
+
+      - name: versions
+        run: |
+          ghc --version
+          cabal --version
+          pkg-config --modversion gtk4 webkitgtk-6.0 gobject-introspection-1.0
+
+      - name: update cabal index
+        run: cabal update
+
+      - name: restore cache
+        uses: actions/cache/restore@v6
+        with:
+          key: devx-${{ steps.devx.outputs.tag }}-${{ github.sha }}
+          path: ~/.cabal-devx/store
+          restore-keys: devx-${{ steps.devx.outputs.tag }}-
+
+      - name: install dependencies
+        run: cabal build --dependencies-only -j2 all
+
+      - name: build
+        run: cabal build all
+
+      - name: save cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          key: devx-${{ steps.devx.outputs.tag }}-${{ github.sha }}
+          path: ~/.cabal-devx/store

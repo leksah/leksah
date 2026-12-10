@@ -1,0 +1,157 @@
+# Build the leksah.github.io site (the homepage plus the in-browser demo:
+# leksah and the sandpit breakout game compiled with GHC's JavaScript
+# backend) in haskell.nix devx shells, and deploy it from master.
+#
+# This is the CI counterpart of `nix build .#leksah-website` (nix/website.nix),
+# which the Haskell-CI workflow doesn't cover.  The JS build runs in the
+# ghc914-js shell; assemble-site (docs/website/try) is compiled with the
+# native ghc914 shell's GHC; Closure Compiler comes from nixpkgs
+# (nix/devx-extras.nix).
+#
+# Deploying needs a deploy key with write access to leksah/leksah.github.io,
+# its private half stored in this repository as the secret
+# LEKSAH_GITHUB_IO_DEPLOY_KEY.  Without it the site is built and uploaded as
+# an artifact only.  The deploy overlays the site onto the repository (as the
+# manual deploys did: it keeps files the build doesn't produce, such as
+# metadata-0.16/0.17) and commits only if something changed.
+name: devx JS demo
+on:
+  - push
+  - pull_request
+  - workflow_dispatch
+jobs:
+  build:
+    name: devx - JS demo - ghc914
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: devx {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Two shells: the native one (for assemble-site) is kept as
+      # `devx-native`, then the JS one is installed as `devx`.  They share
+      # the base layer, so the second is a smaller download.
+      - name: Install the native devx shell
+        uses: ican-group/haskell.nix/.github/actions/devx@9e13cdc62f5372f99ae5b09d9011528ad7245ecf
+        with:
+          compiler: ghc914
+      - name: Keep it as devx-native
+        shell: bash
+        run: ln -s "$(readlink "$RUNNER_TEMP/devx-bin/devx")" "$RUNNER_TEMP/devx-bin/devx-native"
+      - name: Install the JavaScript devx shell
+        id: devx
+        uses: ican-group/haskell.nix/.github/actions/devx@9e13cdc62f5372f99ae5b09d9011528ad7245ecf
+        with:
+          compiler: ghc914
+          target: js
+          install-nix: false
+
+      - name: Closure Compiler from nixpkgs
+        shell: bash
+        run: |
+          nix --extra-experimental-features nix-command \
+            build -f nix/devx-extras.nix closurecompiler --out-link "$RUNNER_TEMP/closurecompiler"
+          echo "$RUNNER_TEMP/closurecompiler/bin" >> "$GITHUB_PATH"
+
+      - name: versions
+        run: |
+          echo "$DEVX_GHC"; $DEVX_GHC --version
+          cabal --version
+          node --version
+
+      - name: update cabal index
+        run: cabal update
+
+      # hslogger hard-depends on network, which has no JS build: use the
+      # patched one nix/hix.nix uses for the JS cross (hsloggerNoNetworkJs).
+      - name: hslogger without network
+        run: |
+          cabal get hslogger-1.3.2.0 --destdir "$RUNNER_TEMP"
+          patch -d "$RUNNER_TEMP/hslogger-1.3.2.0" -p1 < nix/patches/hslogger-no-network-js.patch
+          echo "packages: $RUNNER_TEMP/hslogger-1.3.2.0" > cabal.project.local
+
+      - name: restore cache
+        uses: actions/cache/restore@v6
+        with:
+          key: devx-${{ steps.devx.outputs.tag }}-${{ github.sha }}
+          path: ~/.cabal-devx-js/store
+          restore-keys: devx-${{ steps.devx.outputs.tag }}-
+
+      - name: install dependencies
+        run: cabal build --dependencies-only -j2 leksah:exe:leksah breakout:exe:breakout
+
+      - name: build
+        run: |
+          cabal build leksah:exe:leksah breakout:exe:breakout
+          echo "LEKSAH_JS=$(cabal list-bin leksah:exe:leksah)" >> "$GITHUB_ENV"
+          echo "BREAKOUT_JS=$(cabal list-bin breakout:exe:breakout)" >> "$GITHUB_ENV"
+
+      - name: save cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          key: devx-${{ steps.devx.outputs.tag }}-${{ github.sha }}
+          path: ~/.cabal-devx-js/store
+
+      - name: assemble the site
+        shell: devx-native {0}
+        run: |
+          gen="$RUNNER_TEMP/site-gen"
+          mkdir -p "$gen"
+          cp docs/website/try/*.hs "$gen"/
+          (cd "$gen" && ghc --make -O assemble-site.hs -o assemble-site)
+          "$gen/assemble-site" --repo "$PWD" \
+            --leksah-js "$LEKSAH_JS" --breakout-js "$BREAKOUT_JS" --out "$RUNNER_TEMP/site"
+
+      - name: minify leksah.js
+        shell: bash
+        env:
+          # A standard runner has 16 GB.
+          JAVA_TOOL_OPTIONS: -Xmx13g -Xss64m
+        run: docs/website/try/minify-leksah-js.sh "$RUNNER_TEMP/site" "$PWD"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: leksah-website
+          path: ${{ runner.temp }}/site
+          retention-days: 7
+
+  deploy:
+    name: deploy to leksah.github.io
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    env:
+      DEPLOY_KEY: ${{ secrets.LEKSAH_GITHUB_IO_DEPLOY_KEY }}
+    steps:
+      - name: No deploy key
+        if: env.DEPLOY_KEY == ''
+        run: echo "::notice::LEKSAH_GITHUB_IO_DEPLOY_KEY is not set; the site is in the leksah-website artifact only."
+      - uses: actions/download-artifact@v8
+        if: env.DEPLOY_KEY != ''
+        with:
+          name: leksah-website
+          path: site
+      - uses: actions/checkout@v7
+        if: env.DEPLOY_KEY != ''
+        with:
+          repository: leksah/leksah.github.io
+          ssh-key: ${{ secrets.LEKSAH_GITHUB_IO_DEPLOY_KEY }}
+          path: pages
+      - name: commit and push
+        if: env.DEPLOY_KEY != ''
+        run: |
+          rsync -a site/ pages/
+          cd pages
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The site is unchanged."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Deploy leksah ${GITHUB_SHA::8}" \
+                   -m "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          git push
