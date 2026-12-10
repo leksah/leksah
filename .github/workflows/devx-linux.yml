@@ -19,6 +19,12 @@ jobs:
     name: devx - Linux - ghc914
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      # stdenv's setup.sh, which the devx script runs, starts PATH from
+      # scratch, so the shell has only its own tools; cabal needs git for the
+      # source-repository-packages.  Like `nix develop`, put the runner's
+      # after them (setup.sh evaluates postHook last).
+      postHook: export PATH="$PATH:/usr/bin:/bin"
     defaults:
       run:
         # Every step runs inside the devx shell unless it says otherwise.
