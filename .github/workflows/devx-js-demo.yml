@@ -67,14 +67,16 @@ jobs:
           cabal --version
           node --version
 
+      # Outside the project: there the JS shell's cabal would need a plain
+      # `ghc` (its wrapper passes the JS compiler to building commands only).
       - name: update cabal index
-        run: cabal update
+        run: cd "$RUNNER_TEMP" && cabal update
 
       # hslogger hard-depends on network, which has no JS build: use the
       # patched one nix/hix.nix uses for the JS cross (hsloggerNoNetworkJs).
       - name: hslogger without network
         run: |
-          cabal get hslogger-1.3.2.0 --destdir "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP" && cabal get hslogger-1.3.2.0)
           patch -d "$RUNNER_TEMP/hslogger-1.3.2.0" -p1 < nix/patches/hslogger-no-network-js.patch
           echo "packages: $RUNNER_TEMP/hslogger-1.3.2.0" > cabal.project.local
 

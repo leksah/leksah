@@ -50,6 +50,8 @@ in
       cairo
       pango
       gdk-pixbuf
+      # ATK (gi-webkit -> gi-atk); it is part of at-spi2-core now.
+      at-spi2-core
     ];
   };
 }
