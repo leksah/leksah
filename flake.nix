@@ -137,7 +137,8 @@
           # The leksah.github.io site root: homepage + the in-browser demo (the
           # ghcjs cross builds of leksah and the sandpit breakout game),
           # assembled by a Haskell program compiled inside the derivation
-          # (see nix/website.nix).  Mirror the output to leksah.github.io.
+          # (see nix/website.nix).  leksah.github.io publishes the same site,
+          # built by .github/workflows/devx-js-demo.yml.
           # The CI workflow generator (see nix/haskell-ci.nix).
           haskell-ci = import ./nix/haskell-ci.nix {
             inherit pkgs;

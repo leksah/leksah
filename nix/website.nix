@@ -1,8 +1,9 @@
 # The leksah.github.io site root as a nix derivation (`nix build '.#leksah-website'`): the homepage plus the in-browser demo
 # (leksah compiled with the GHC JS backend) and the breakout game it plays in
-# a browser pane.  The output is the exact directory to mirror to the
-# leksah/leksah.github.io repo (or serve locally:
-# `python3 -m http.server -d result`).
+# a browser pane.  Serve it locally with `python3 -m http.server -d result`.
+# leksah.github.io publishes the same site, built in CI by
+# .github/workflows/devx-js-demo.yml (called from that repository's Pages
+# workflow).
 #
 # The orchestration is Haskell, not bash: docs/website/try/assemble-site.hs
 # (boot libraries only) is compiled here with the project's own native GHC —

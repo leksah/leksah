@@ -1,24 +1,29 @@
 # Build the leksah.github.io site (the homepage plus the in-browser demo:
 # leksah and the sandpit breakout game compiled with GHC's JavaScript
-# backend) in haskell.nix devx shells, and deploy it from master.
+# backend) in haskell.nix devx shells.
 #
 # This is the CI counterpart of `nix build .#leksah-website` (nix/website.nix),
 # which the Haskell-CI workflow doesn't cover.  The JS build runs in the
 # ghc914-js shell; assemble-site (docs/website/try) is compiled with the
 # native ghc914 shell's GHC; Closure Compiler comes from nixpkgs
-# (nix/devx-extras.nix).
+# (nix/devx-extras.nix).  The site is uploaded as the leksah-website
+# artifact.
 #
-# Deploying needs a deploy key with write access to leksah/leksah.github.io,
-# its private half stored in this repository as the secret
-# LEKSAH_GITHUB_IO_DEPLOY_KEY.  Without it the site is built and uploaded as
-# an artifact only.  The deploy overlays the site onto the repository (as the
-# manual deploys did: it keeps files the build doesn't produce, such as
-# metadata-0.16/0.17) and commits only if something changed.
+# Deploying is leksah/leksah.github.io's job: its workflow calls this one
+# (workflow_call, with the leksah commit to build) and publishes the
+# artifact with GitHub Pages' own actions.  That needs no token for this
+# repository and makes no commits there.
 name: devx JS demo
 on:
-  - push
-  - pull_request
-  - workflow_dispatch
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      leksah-ref:
+        description: The leksah/leksah commit to build
+        type: string
+        required: true
 jobs:
   build:
     name: devx - JS demo - ghc914
@@ -34,7 +39,13 @@ jobs:
       run:
         shell: devx {0}
     steps:
+      # Called from leksah.github.io, the workflow runs there: check out
+      # leksah explicitly.  Otherwise the default (this repository, this
+      # event's commit).
       - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.leksah-ref && 'leksah/leksah' || github.repository }}
+          ref: ${{ inputs.leksah-ref }}
 
       # Two shells: the native one (for assemble-site) is kept as
       # `devx-native`, then the JS one is installed as `devx`.  They share
@@ -98,10 +109,13 @@ jobs:
           # not rebuild for a change of RTS options alone.)
           printf 'package leksah\n  ghc-options: +RTS -M14G -c -RTS\n' >> cabal.project.local
 
+      # Keyed by the leksah commit, not github.sha: called from
+      # leksah.github.io, github.sha is that repository's commit, which a
+      # new leksah commit doesn't change.
       - name: restore cache
         uses: actions/cache/restore@v6
         with:
-          key: devx-${{ steps.devx.outputs.tag }}-${{ github.sha }}
+          key: devx-${{ steps.devx.outputs.tag }}-${{ inputs.leksah-ref || github.sha }}
           path: ~/.cabal-devx-js/store
           restore-keys: devx-${{ steps.devx.outputs.tag }}-
 
@@ -118,7 +132,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v6
         with:
-          key: devx-${{ steps.devx.outputs.tag }}-${{ github.sha }}
+          key: devx-${{ steps.devx.outputs.tag }}-${{ inputs.leksah-ref || github.sha }}
           path: ~/.cabal-devx-js/store
 
       - name: assemble the site
@@ -144,40 +158,3 @@ jobs:
           path: ${{ runner.temp }}/site
           retention-days: 7
 
-  deploy:
-    name: deploy to leksah.github.io
-    needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
-    env:
-      DEPLOY_KEY: ${{ secrets.LEKSAH_GITHUB_IO_DEPLOY_KEY }}
-    steps:
-      - name: No deploy key
-        if: env.DEPLOY_KEY == ''
-        run: echo "::notice::LEKSAH_GITHUB_IO_DEPLOY_KEY is not set; the site is in the leksah-website artifact only."
-      - uses: actions/download-artifact@v8
-        if: env.DEPLOY_KEY != ''
-        with:
-          name: leksah-website
-          path: site
-      - uses: actions/checkout@v7
-        if: env.DEPLOY_KEY != ''
-        with:
-          repository: leksah/leksah.github.io
-          ssh-key: ${{ secrets.LEKSAH_GITHUB_IO_DEPLOY_KEY }}
-          path: pages
-      - name: commit and push
-        if: env.DEPLOY_KEY != ''
-        run: |
-          rsync -a site/ pages/
-          cd pages
-          git add -A
-          if git diff --cached --quiet; then
-            echo "The site is unchanged."
-            exit 0
-          fi
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "Deploy leksah ${GITHUB_SHA::8}" \
-                   -m "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          git push
