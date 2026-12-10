@@ -52,6 +52,23 @@ in
       gdk-pixbuf
       # ATK (gi-webkit -> gi-atk); it is part of at-spi2-core now.
       at-spi2-core
+      # Only in .pc files' Requires.private, so nixpkgs doesn't propagate
+      # them, but cabal also asks pkg-config for the --static flags, which
+      # need every one (Ubuntu's -dev packages depend on them).
+      libsysprof-capture
+      libxdmcp
+      libxt
+      pcre2
+      libuuid
+      lzo
+      libselinux
+      libsepol
+      fribidi
+      sqlite
+      libpsl
+      libthai
+      libdatrie
+      nghttp2
     ];
   };
 }
