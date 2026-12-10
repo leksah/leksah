@@ -69,10 +69,9 @@ jobs:
 
       # Outside the project: there the JS shell's cabal would need a plain
       # `ghc` (its wrapper passes the JS compiler to building commands only).
-      # A standard runner has 16 GB, and GHC's JavaScript backend on
-      # jsaddle-dom (allowed a 10 GB heap in cabal.project) next to a second
-      # job ran it out: the runner stopped answering.  Swap on the runner's
-      # scratch disk gives it room.
+      # A standard runner has 16 GB, and GHC's JavaScript backend on the
+      # leksah library needs nearly all of it (see the heap cap below);
+      # without room to swap the rest out, the runner stopped answering.
       - name: more swap
         shell: bash
         run: |
@@ -92,6 +91,12 @@ jobs:
           (cd "$RUNNER_TEMP" && cabal get hslogger-1.3.2.0)
           patch -d "$RUNNER_TEMP/hslogger-1.3.2.0" -p1 < nix/patches/hslogger-no-network-js.patch
           echo "packages: $RUNNER_TEMP/hslogger-1.3.2.0" > cabal.project.local
+          # The leksah library under the JS backend needs 10-14 GB of heap
+          # (one GHC for all its modules).  Capped, with the compacting
+          # collector, it stays near 14.8 GB resident instead of spilling
+          # ~9 GB into swap, which is what stalled the runner.  (cabal does
+          # not rebuild for a change of RTS options alone.)
+          printf 'package leksah\n  ghc-options: +RTS -M14G -c -RTS\n' >> cabal.project.local
 
       - name: restore cache
         uses: actions/cache/restore@v6
