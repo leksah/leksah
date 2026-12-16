@@ -58,6 +58,13 @@ let
     package lsp-types
       ghc-options: -fexternal-interpreter
   '';
+  # The same failure in HLS's own TH (hls-semantic-tokens-plugin's splices
+  # load ghcide and the ghc library).  Only for the HLS tool's project.
+  hlsDarwinExternalInterpreter = pkgs.lib.optionalString
+      (pkgs.stdenv.hostPlatform.isDarwin && pkgs.stdenv.hostPlatform.isAarch64) ''
+    package haskell-language-server
+      ghc-options: -fexternal-interpreter
+  '';
   # Under the v2 slice builder a slice builds one component, but cabal's
   # solver still resolves the whole package, executables included.  The
   # stable-haskell mingw compiler preinstalls no boot libraries (they are
@@ -127,12 +134,12 @@ let
     packages: ${patchedHackage "ghc-exactprint" "1.14.3.0" ./patches/ghc-exactprint-1.14-stable-ghc-9.14.patch}
     packages: ${patchedHackage "hie-bios" "0.21.0" ./patches/hie-bios-stable-ghc-9.14-ospath.patch}
   '';
-  # HLS's own hls-cabal-plugin doesn't compile against the fork's Cabal-syntax
-  # 3.17: CondTree lost its middle type param, and runParseResult now wraps
-  # warnings/errors in *WithSource.  Patch the git source and hand the patched
-  # tree to the tool as its `src`, so the solver plans against the code the
-  # build compiles (same rule as the hackage deps above; the patch is
-  # CPP-guarded on Cabal_syntax >= 3.17, so it's a no-op for other compilers).
+  # HLS's hls-cabal-plugin supports the Cabal 3.18 API (CondTree without its
+  # middle type param, *WithSource warnings/errors, Verbosity split into flags
+  # + handles), but the fork already has that API in its 3.17: lower the CPP
+  # guards.  Patch the git source and hand the patched tree to the tool as its
+  # `src`, so the solver plans against the code the build compiles (same rule
+  # as the hackage deps above).
   hlsSrc =
     if isGhc914sh
     then pkgs.applyPatches {
@@ -140,9 +147,6 @@ let
       src = pkgs.hls-github-src;
       patches = [
         ./patches/hls-cabal-plugin-cabal-syntax-3.17.patch
-        # The fork's Cabal 3.17 split Verbosity into VerbosityFlags + handles;
-        # readBuildTargets needs a whole Verbosity built with mkVerbosity.
-        ./patches/hls-cabal-plugin-cabal-3.17-verbosity.patch
         # ghc914-sh reports the project GHC as "9.14" but HLS is compiled
         # against its library (cProjectVersion "9.14.0"); relax ghcide's exact
         # version-equality guard so it loads ghc914-sh projects.
@@ -371,16 +375,22 @@ rec {
           # Relaxing the bound instead would mean porting both to the 3.17
           # ParseResult/PErrorWithSource API for no gain.
           #
+          # -tilia: the same for the Tilia formatter (on by default for GHC >=
+          # 9.14).  tilia 0.3 has no Cabal-syntax cap, so it plans, but it
+          # fails to compile: it uses CondTree with the middle type param that
+          # the fork's 3.17 dropped.
+          #
           # The other formatters need nothing: HLS already disables
           # stylish-haskell itself for ghc >= 9.14 (its ghc-lib-parser doesn't
           # support it), and the cabal-fmt / cabal-gild plugins shell out to
           # external binaries instead of linking a formatter library.
-          # Revisit when ormolu/fourmolu support Cabal-syntax 3.17.
+          # Revisit when ormolu/fourmolu/tilia support Cabal-syntax 3.17.
           cabalProjectLocal =
             "allow-newer: cabal-add:Cabal-syntax, cabal-add:Cabal\n"
             + "constraints: haskell-language-server -dynamic\n"
-            + "constraints: haskell-language-server -ormolu -fourmolu\n"
-            + clibNoRts + hlsDepsPatched + darwinExternalInterpreter;
+            + "constraints: haskell-language-server -ormolu -fourmolu -tilia\n"
+            + clibNoRts + hlsDepsPatched + darwinExternalInterpreter
+            + hlsDarwinExternalInterpreter;
         };
       };
       buildInputs = [
