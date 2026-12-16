@@ -36,7 +36,7 @@ jobs:
         id: devx
         # Pinned to the haskell.nix commit in flake.lock; the shell itself is
         # the latest tested one for that compiler.
-        uses: ican-group/haskell.nix/.github/actions/devx@f5e567e2ec6a017ee2e8ed5b1047ead4e057732e
+        uses: ican-group/haskell.nix/.github/actions/devx@bba768e12b13c77acc46dc23a3c1e0feea5093c6
         with:
           compiler: ghc914
 

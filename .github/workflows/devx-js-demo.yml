@@ -51,7 +51,7 @@ jobs:
       # `devx-native`, then the JS one is installed as `devx`.  They share
       # the base layer, so the second is a smaller download.
       - name: Install the native devx shell
-        uses: ican-group/haskell.nix/.github/actions/devx@f5e567e2ec6a017ee2e8ed5b1047ead4e057732e
+        uses: ican-group/haskell.nix/.github/actions/devx@bba768e12b13c77acc46dc23a3c1e0feea5093c6
         with:
           compiler: ghc914
       - name: Keep it as devx-native
@@ -59,7 +59,7 @@ jobs:
         run: ln -s "$(readlink "$RUNNER_TEMP/devx-bin/devx")" "$RUNNER_TEMP/devx-bin/devx-native"
       - name: Install the JavaScript devx shell
         id: devx
-        uses: ican-group/haskell.nix/.github/actions/devx@f5e567e2ec6a017ee2e8ed5b1047ead4e057732e
+        uses: ican-group/haskell.nix/.github/actions/devx@bba768e12b13c77acc46dc23a3c1e0feea5093c6
         with:
           compiler: ghc914
           target: js
