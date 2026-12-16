@@ -1,7 +1,6 @@
 { pkgs, config, ... }:
 (
 let
-  sources = import ./sources.nix {};
   optionalAttrs = b: a: if b then a else {};
   system = null;
   isGhc914sh = config.compiler-nix-name == "ghc914-sh";
