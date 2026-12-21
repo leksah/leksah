@@ -129,6 +129,7 @@ import IDE.Web.AgentNames
        (adoptContinuation, adoptContinuationIn, NameRec(..), agentContinuations, agentNameFor, agentNames, renameAgent,
         remoteNameOf, resolveAgentName, touchAgentNames)
 import IDE.Web.AgentMail (addPending, claimDelivery, commandKey, logCommand, maxMailAge, releaseDelivery)
+import IDE.Web.AgentInbox (forgetInbox, inboxReady, inboxSend, noteInbox)
 import IDE.App (appNote, getGlobalApp)
 import IDE.Web.AgentRoles (AgentRole(..), agentRoles, findAgentRole, findRemoteAgentRole, roleNote)
 import IDE.Web.Claude
@@ -701,7 +702,7 @@ showAgentPaneWith here sid = showLiveSessionWith' sid >>= \case
 
 -- | What became of a message an agent sent.
 data SendResult
-  = Sent Text      -- ^ typed into the target's pane (the usual answer)
+  = Sent Text      -- ^ in the target's inbox, or typed into its pane
   | Queued         -- ^ not reachable from here: in this machine's event log,
                    --   for the leksah that can reach it ('IDE.Web.AgentMail')
   | Failed Text    -- ^ could not be sent or queued (why)
@@ -712,7 +713,29 @@ data SendResult
 -- whichever leksah can reach it, which delivers it once.  With no caller (a
 -- shell, not an agent) there is nobody to queue it from: the usual answer.
 sendOrQueue :: Maybe Text -> Text -> Bool -> Text -> IO SendResult
-sendOrQueue caller sid submit txt = agentPane sid >>= \case
+sendOrQueue caller sid submit txt = viaInbox caller sid submit txt >>= \case
+  Just r  -> return (Sent r)
+  Nothing -> sendOrQueue' caller sid submit txt
+
+-- | An agent's message, submitted, to a Claude session whose inbox leksah
+-- knows ("IDE.Web.AgentInbox"): the receiver is told another session sent
+-- it, as it was, where typed into its pane it would read as its user's own.
+-- Reaches a session in no pane leksah has, too (a background session, a
+-- terminal outside leksah).  'Nothing': not sent that way — a person's or
+-- leksah's own message (those are typed, as the user's), text to leave in
+-- the composer, a Codex or agy session (no inbox), or one whose inbox is
+-- unknown, in a mode that could hold the message, or not answering.
+viaInbox :: Maybe Text -> Text -> Bool -> Text -> IO (Maybe Text)
+viaInbox (Just me) sid True txt = do
+  from <- nameOfSession me
+  inboxSend sid from txt >>= \case
+    Right () -> return . Just $ "Delivered to " <> sid <> "'s inbox: it reads it at \
+                                \its next tool call, or at once if it is idle.\n"
+    Left _   -> return Nothing
+viaInbox _ _ _ _ = return Nothing
+
+sendOrQueue' :: Maybe Text -> Text -> Bool -> Text -> IO SendResult
+sendOrQueue' caller sid submit txt = agentPane sid >>= \case
   Just _ -> either Failed Sent <$> agentSendE sid submit txt
   Nothing -> case caller of
     Nothing -> Failed <$> agentSend sid submit txt
@@ -742,23 +765,28 @@ nameOfSession sid = do
 -- its claim on the delivery is the one that holds; otherwise it is retried
 -- on every poll for a while (the target may be resumed, or shown by this
 -- leksah later).
-deliverLogged :: Maybe Text -> Double -> Text -> Text -> Bool -> Text -> IO ()
-deliverLogged mhost t key sid submit txt = do
+deliverLogged :: Maybe Text -> Double -> Text -> Text -> Text -> Bool -> Text -> IO ()
+deliverLogged mhost t key from sid submit txt = do
   now <- realToFrac <$> getPOSIXTime
   -- (one from long ago is not delivered: 'maxMailAge')
   when (now - t < maxMailAge) $ do
     settled <- attempt
     unless settled $ addPending key attempt
   where
-    attempt = agentPane sid >>= \case
-      Nothing -> return False
-      Just _ -> claimDelivery mhost key >>= \case
+    -- (its inbox, else its pane: 'sendOrQueue')
+    attempt = do
+      pane <- isJust <$> agentPane sid
+      inbox <- if submit then inboxReady sid else return False
+      if not (pane || inbox) then return False else claimDelivery mhost key >>= \case
         Nothing    -> return False              -- (its store unreachable: later)
         Just False -> return True               -- (another leksah has it)
-        Just True  -> agentSendE sid submit txt >>= \case
-          Right _ -> return True
-          -- (it did not go after all: give the claim back, and try again)
-          Left _  -> False <$ releaseDelivery mhost key
+        Just True  -> viaInbox (Just from) sid submit txt >>= \case
+          Just _ -> return True
+          Nothing | not pane -> False <$ releaseDelivery mhost key
+                  | otherwise -> agentSendE sid submit txt >>= \case
+            Right _ -> return True
+            -- (it did not go after all: give the claim back, and try again)
+            Left _  -> False <$ releaseDelivery mhost key
 
 -- | Type @txt@ into a live session's composer, optionally pressing Enter to
 -- submit it as a turn.
@@ -1284,10 +1312,18 @@ agentHook mpid ev raw ("codex" : rest) =
 agentHook mpid ev raw ("agy" : rest) =
   agyHook mpid ev raw (mfilter (not . T.null) (listToMaybe rest))
           (listToMaybe (drop 1 rest) >>= readMaybe . T.unpack)
-agentHook mpid ev raw _ = (`catch` \(_ :: SomeException) -> return "") $ do
+agentHook mpid ev raw rest = (`catch` \(_ :: SomeException) -> return "") $ do
   let h = parseHookIn raw
       field = hiField h
       sid = field "session_id"
+  -- Where its inbox is (leksah-cmd adds it after the payload), and the
+  -- permission mode that decides whether a peer's message goes in unasked.
+  forM_ sid $ \s -> do
+    noteInbox s (case dropWhile (/= "inbox") rest of
+                   (_ : sock : tok : _) -> Just (T.unpack sock, tok)
+                   _                    -> Nothing)
+              (field "permission_mode")
+    when (ev == "SessionEnd") $ forgetInbox s
   -- Only SessionStart needs to know which claude process is calling (a `ps`
   -- walk, ~100ms): every other event skips the lookup, and Stop — a
   -- synchronous hook at the end of every turn — answers at once.  The
@@ -1432,7 +1468,7 @@ remoteAgentEvent host history line = case decodeStrict' line of
                     (submit, ps) = flags False args
                     txt = T.intercalate " " ps
                 unless (T.null txt) $
-                  deliverLogged mhost t (commandKey caller t ev) sid submit txt
+                  deliverLogged mhost t (commandKey caller t ev) caller sid submit txt
               -- (an agent that said it was done with no leksah answering:
               -- its summary goes to the agent that started it)
               "done" -> do
@@ -1442,7 +1478,7 @@ remoteAgentEvent host history line = case decodeStrict' line of
                 forM_ parent $ \p -> do
                   name <- nameOfSession sid
                   let summary = fromMaybe "" (lookup "--summary" (zip args (drop 1 args)))
-                  deliverLogged mhost t (commandKey sid t ev) p True (name <> " is done: " <> summary)
+                  deliverLogged mhost t (commandKey sid t ev) sid p True (name <> " is done: " <> summary)
               _ -> return ()
             pokeClaudeStatus
           _ -> return ()

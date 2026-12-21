@@ -172,7 +172,9 @@ usage = T.unlines
   , "  leksah-cmd agent wait SID [--timeout S]"
   , "                                     block until that agent is idle (or needs a human)"
   , "  leksah-cmd agent read SID [--last N]   what it last said"
-  , "  leksah-cmd agent send SID [--submit] TEXT   type TEXT into another session"
+  , "  leksah-cmd agent send SID [--submit] TEXT   send TEXT to another session"
+  , "                                     (from an agent with --submit: into a Claude"
+  , "                                     session's inbox; otherwise typed into its pane)"
   , "  leksah-cmd agent show SID          bring that session's pane to the front"
   , "  leksah-cmd agent describe [SID] --title T --html H"
   , "                                     set how an agent appears in the Agents pane"
@@ -257,8 +259,17 @@ main = getArgs >>= \case
     -- UserPromptSubmit, Stop…) wait for it.  leksah answers in a few ms; a
     -- leksah that is wedged but still accepting connections must not stall
     -- them all for long.
+    -- A Claude session's own inbox (Claude Code exports it to its hooks):
+    -- leksah delivers another agent's message there ("IDE.Web.AgentInbox").
+    -- Sent with every event, so a restarted leksah learns it again at once.
+    inbox <- if isJust cli then return [] else do
+      ms <- lookupEnv "CLAUDE_CODE_MESSAGING_SOCKET"
+      mt <- lookupEnv "CLAUDE_CODE_MESSAGING_TOKEN"
+      return $ case ms of
+        Just s | not (null s) -> ["inbox", s, fromMaybe "" mt]
+        _                     -> []
     r <- timeout 1500000 . tryReply $
-           (["agent", "hook", ev, T.unpack (decodeUtf8With lenientDecode input)] <> rest)
+           (["agent", "hook", ev, T.unpack (decodeUtf8With lenientDecode input)] <> rest <> inbox)
     case r of
       Just (Just t) | not (T.null (T.strip t)) -> T.putStr t
       _                                        -> return ()

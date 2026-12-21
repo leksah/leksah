@@ -227,7 +227,13 @@
   it can ask the user things, and it outlives your turn. Then `agent list`
   (id/state/pane/dir/title, yours marked), `agent read SID [--last N]` (what it
   said), `agent wait SID` (blocks — client-side polling), `agent send SID
-  [--submit] TEXT` (multi-line goes through a bracketed paste), `agent show SID`,
+  [--submit] TEXT` (from an agent, submitted, to a Claude session: into that
+  session's own Claude Code inbox — `CLAUDE_CODE_MESSAGING_SOCKET`, learnt from
+  its hooks — so it arrives as a peer's message, reaches sessions in no leksah
+  pane, and waits for the next tool call if busy; `IDE.Web.AgentInbox`.  A
+  person's send, an unsubmitted one, Codex/agy, a remote session or one in
+  bypass/plan mode is typed instead: multi-line via bracketed paste),
+  `agent show SID`,
   `agent me`. A forked child is told to report back with `agent send`, and is
   allow-listed for exactly that one command (not `agent fork` — no silent
   fan-out).
