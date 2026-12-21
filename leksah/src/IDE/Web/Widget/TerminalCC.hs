@@ -197,6 +197,15 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
         (\ui -> maybe 1 ((/ 100) . fromIntegral . _wwZoom)
                       (M.lookup (cWindowId ctx) (ui ^. webWindows)))
           <$> cUi ctx
+    -- The terminal font has finished loading ('LeksahTerm.onCellChange'): a
+    -- cell measured before then was the FALLBACK font's (Menlo's 7.8x16 for
+    -- Hasklig's 7.5x18), and a grid computed from it overflows the pane — 63
+    -- rows of 18px in a box for 56, the top or bottom rows cut off.  Every
+    -- leaf measures its cell again, as on a zoom change.
+    (cellChangeE, fireCellChange) <- newTriggerEvent
+    performEvent_ $ ffor pb $ \_ -> liftJSM . void $
+        jsg ("LeksahTerm" :: Text) ^. js1 ("onCellChange" :: Text)
+            (fun $ \_ _ _ -> liftIO (fireCellChange ()))
     (evE, fireEv) <- newTriggerEvent
     (ccStartedE, fireCCStarted) <- newTriggerEvent
     -- A pane whose resync never completed ('staleResync'): restart it once
@@ -1454,7 +1463,8 @@ terminalCCWidget ctx lwId sessionId selectedE leafViewW closeMenuD renderCloseMe
                                 -- and can run first (see zoomOf in IDE.Web.Main).
                                 cellLE <- performEvent $
                                     ffor (leftmost [ tag (current zoomFracD) pbFont
-                                                   , updated zoomFracD ]) $ \z ->
+                                                   , updated zoomFracD
+                                                   , tag (current zoomFracD) cellChangeE ]) $ \z ->
                                         liftJSM (getCellMetricsForZ mbFont z)
                                 cellLD <- holdUniqDyn =<< holdDyn Nothing (Just <$> cellLE)
                                 dyn_ $ ffor cellLD $ \mbCell -> forM_ mbCell $ \cellL -> do

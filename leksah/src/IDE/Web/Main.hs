@@ -5636,10 +5636,40 @@ terminalWriteJs = T.unlines
   , "             fontSize: fontSizeFor(sz, z),"
   , "             lineHeight: 1.07, letterSpacing: -0.5 };"
   , "  }"
+  -- A web font (the bundled Hasklig) measures as its FALLBACK until it has
+  -- loaded, and nothing loads it until something asks: right after a launch
+  -- the first terminals can be measured before then.  So a cell is cached
+  -- only once the font is loaded (document.fonts.check); a measurement
+  -- before that is used but not kept, and starts the load
+  -- (document.fonts.load) — whose end drops the cache and tells every
+  -- terminal pane to measure again (onCellChange; TerminalCC re-measures as
+  -- on a zoom change).  Waiting on document.fonts.ready instead (as before)
+  -- missed it: that settles at once when no load has STARTED, and the
+  -- fallback's cell stayed cached for good — 63 rows of 18px in a pane for 56.
+  , "  var cellListeners = [];"
+  , "  function onCellChange(f){ if (typeof f === 'function') cellListeners.push(f); }"
+  , "  function fontSpec(o){ return o.fontSize + 'px ' + o.fontFamily; }"
+  , "  function fontLoaded(o){"
+  , "    try { return !document.fonts || !document.fonts.check || document.fonts.check(fontSpec(o)); }"
+  , "    catch (e) { return true; }"
+  , "  }"
+  , "  var fontLoading = {};"
+  , "  function loadThenRemeasure(o){"
+  , "    var spec = fontSpec(o);"
+  , "    if (fontLoading[spec] || !document.fonts || !document.fonts.load) return;"
+  , "    fontLoading[spec] = true;"
+  , "    document.fonts.load(spec).then(function(){"
+  , "      delete fontLoading[spec];"
+  , "      cellCache = {};"
+  , "      for (var i = 0; i < cellListeners.length; i++) { try { cellListeners[i](); } catch (e) {} }"
+  , "    }, function(){ delete fontLoading[spec]; });"
+  , "  }"
   , "  function measureCell(sz, z){"
   , "    var o = fontOpts(sz, z);"
   , "    var key = o.fontFamily + '/' + o.fontSize;"
   , "    if (cellCache[key]) return cellCache[key];"
+  , "    var loaded = fontLoaded(o), m;"
+  , "    if (!loaded) loadThenRemeasure(o);"
   , "    try {"
   , "      var host = document.createElement('div');"
   -- Roomy on purpose: the probe must hold 80x24 cells at the font it is asked
@@ -5668,24 +5698,19 @@ terminalWriteJs = T.unlines
   -- zoomed size, so each zoom level gets its own entry rather than a stale one.)
   , "      var zz = zoomOf(z);"
   , "      var r = s ? s.getBoundingClientRect() : null;"
-  , "      if (r && r.width && r.height)"
-  , "        cellCache[key] = { w: r.width / 80 / zz, h: r.height / 24 / zz };"
+  , "      if (r && r.width && r.height) {"
+  , "        m = { w: r.width / 80 / zz, h: r.height / 24 / zz };"
+  , "        if (loaded) cellCache[key] = m;"
+  , "      }"
   , "      t.dispose();"
   , "      document.body.removeChild(host);"
   , "    } catch (e) {}"
-  , "    return cellCache[key];"
+  , "    return m;"
   , "  }"
   , "  function cellMetrics(sz, z){ return measureCell(sz, z); }"
-  -- After the configured font has actually loaded, drop the cache and re-measure:
-  -- a web font (e.g. bundled Hasklig) reports fallback metrics before it loads.
-  -- document.fonts.ready settles after pending loads (immediately for system
-  -- fonts like Menlo/Monaco).
-  , "  function warmCell(){"
-  , "    try {"
-  , "      if (document.fonts && document.fonts.ready) document.fonts.ready.then(function(){ cellCache = {}; measureCell(); }, measureCell);"
-  , "      else measureCell();"
-  , "    } catch (e) { measureCell(); }"
-  , "  }"
+  -- Measure once early: if the font has not loaded yet this starts its load
+  -- (see measureCell), so the first terminals usually find it ready.
+  , "  function warmCell(){ try { measureCell(); } catch (e) {} }"
   , "  if (window.requestAnimationFrame) requestAnimationFrame(warmCell); else warmCell();"
   -- Rebuild every terminal's WebGL glyph atlas and repaint.  The atlas is a
   -- GPU texture shared by all the terminals, and it can go bad WITHOUT a
@@ -5705,7 +5730,7 @@ terminalWriteJs = T.unlines
   , "  }"
   , "  window.addEventListener('focus', redrawAll);"
   , "  document.addEventListener('visibilitychange', function(){ if (!document.hidden) redrawAll(); });"
-  , "  return { register: register, unregister: unregister, write: write, loadWebgl: loadWebgl, cellMetrics: cellMetrics, fontOpts: fontOpts, setFontSize: setFontSize, applyZoom: applyZoom, redrawAll: redrawAll, byId: byId };"
+  , "  return { register: register, unregister: unregister, write: write, loadWebgl: loadWebgl, cellMetrics: cellMetrics, onCellChange: onCellChange, fontOpts: fontOpts, setFontSize: setFontSize, applyZoom: applyZoom, redrawAll: redrawAll, byId: byId };"
   , "})();"
   ]
 
