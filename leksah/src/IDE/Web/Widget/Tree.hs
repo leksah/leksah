@@ -23,7 +23,7 @@ module IDE.Web.Widget.Tree
   ) where
 
 import Control.Lens
-       ((#), (.~), _Wrapped)
+       ((#), (.~), (^.), _Wrapped)
 import Control.Monad (void)
 
 import Data.Bool (bool)
@@ -34,7 +34,7 @@ import Data.Map (Map)
 import qualified Data.Map as Map (insertWith)
 import Data.Text (Text)
 
-import Language.Javascript.JSaddle (liftJSM)
+import Language.Javascript.JSaddle (js1, liftJSM)
 
 import Reflex
        (constDyn, switchHold, leftmost, tag, ffor,
@@ -50,7 +50,6 @@ import GHCJS.DOM.EventM (event, onSync)
 import GHCJS.DOM.GlobalEventHandlers (click, dblClick)
 import GHCJS.DOM.MouseEvent (getAltKey, getShiftKey)
 import GHCJS.DOM.Types (HTMLElement(..), uncheckedCastTo)
-import GHCJS.DOM.Element (scrollIntoView)
 import GHCJS.DOM.Enums (ScrollLogicalPosition(..))
 import GHCJS.DOM.ScrollIntoViewOptions (newScrollIntoViewOptions, setBlock)
 -- The source 'Element(..)' constructor must be in scope for uncheckedCastTo's
@@ -274,6 +273,12 @@ treeItem' revealD itemClass = treeItemDynAttr' revealD (constDyn ("class" =: ite
 -- | Scroll @el@ into view (just enough — @block: nearest@) whenever the trigger
 -- event fires, deferred to a 'requestAnimationFrame' so it runs after the
 -- revealing tree expansion has been laid out.
+--
+-- The method is called directly, not through "GHCJS.DOM.Element": since 0.10
+-- its 'scrollIntoView' (and @scrollIntoView_@) waits on the promise that newer
+-- drafts of the spec return.  WebKit still returns nothing, so that threw
+-- (@undefined.then@), failing the rest of the JS batch and leaving a thread
+-- waiting for good.
 scrollIntoViewNearest
   :: MonadWidget t m
   => Event t a
@@ -283,5 +288,5 @@ scrollIntoViewNearest e elm =
   performEvent_ $ ffor e $ \_ -> liftJSM $ do
     o <- newScrollIntoViewOptions
     setBlock o ScrollLogicalPositionNearest
-    nextFrame . void $ scrollIntoView (_element_raw elm) (Just o)
+    nextFrame . void $ _element_raw elm ^. js1 ("scrollIntoView" :: Text) o
 
