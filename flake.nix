@@ -119,9 +119,9 @@
         # Headless runtime smoke test for the GTK4/WebKitGTK 6.0 front end.
         extraChecks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           leksah-webkitgtk-smoke = pkgs.callPackage ./nix/webkitgtk-smoke.nix {
-            leksah-webkitgtk = flake.packages."leksah:exe:leksah";
+            leksah = flake.packages."leksah:exe:leksah";
             leksah-cmd = flake.packages."leksah:exe:leksah-cmd";
-            leksah-src = ./.;
+            leksah-datadir = ./leksah;
           };
         };
       in flake // {

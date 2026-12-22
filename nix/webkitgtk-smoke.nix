@@ -1,18 +1,19 @@
-# Headless runtime smoke test for leksah-webkitgtk: launch the full IDE
-# under Xvfb and assert its warp server comes up (proves the GTK4 window,
-# the WebKitGTK 6.0 WebView and the jsaddle wiring all started).
+# Headless runtime smoke test for the Linux front end (exe:leksah, GTK4 +
+# WebKitGTK): launch the full IDE under Xvfb and assert its warp server
+# comes up (proves the GTK4 window, the WebKitGTK 6.0 WebView and the
+# jsaddle wiring all started).
 #
 # The environment exists to make WebKitGTK viable inside the nix build
 # sandbox: no /etc/dbus-1 (point dbus at its store config), no bubblewrap
 # (WebKit's own sandbox can't nest), and no /run/opengl-driver (point
 # glvnd/mesa loaders at the store and software-render with llvmpipe).
 { lib, runCommand, xvfb-run, dbus, curl, gsettings-desktop-schemas, gtk4, mesa
-, leksah-webkitgtk, leksah-cmd, leksah-src }:
+, leksah, leksah-cmd, leksah-datadir }:
 let
   mesaDrivers = mesa.drivers or mesa;
 in
 runCommand "leksah-webkitgtk-smoke" {
-  nativeBuildInputs = [ xvfb-run dbus curl leksah-webkitgtk leksah-cmd ];
+  nativeBuildInputs = [ xvfb-run dbus curl leksah leksah-cmd ];
 } ''
   export HOME=$TMPDIR
   export XDG_RUNTIME_DIR=$TMPDIR
@@ -28,12 +29,12 @@ runCommand "leksah-webkitgtk-smoke" {
   export LIBGL_DRIVERS_PATH=${mesaDrivers}/lib/dri
   export GBM_BACKENDS_PATH=${mesaDrivers}/lib/gbm
   # Data files (xterm/codemirror bundles, prefs, pics) come straight from
-  # the source tree, like leksah-nix.sh's dev loop.
-  export leksah_datadir=${leksah-src}
+  # the source tree, like leksah.sh's dev loop.
+  export leksah_datadir=${leksah-datadir}
 
   xvfb-run -a -s "-screen 0 1280x800x24" \
     dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- \
-    leksah-webkitgtk > log 2>&1 &
+    leksah > log 2>&1 &
   pid=$!
 
   ok=""
